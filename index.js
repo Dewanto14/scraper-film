@@ -245,9 +245,11 @@ async function extractStreamFromEmbed(embedUrl, referer) {
   };
 }
 
-// Pilih server terbaik yang menghasilkan .m3u8
+// Pilih server terbaik yang menghasilkan .m3u8 + simpan log attempts semua server
 async function resolveBestStream(servers, watchUrl) {
   let bestResult = null;
+  const attempts = [];
+
   for (const s of servers) {
     const link = s?.link || s?.url || s?.embed || s?.src;
     if (!link || !/^https?:\/\//i.test(link)) continue;
@@ -255,14 +257,24 @@ async function resolveBestStream(servers, watchUrl) {
 
     try {
       const result = await extractStreamFromEmbed(link, watchUrl);
+      attempts.push({
+        server: s.name,
+        embedUrl: link,
+        hasM3u8: !!result.m3u8,
+        debug: result.debug || null,
+      });
+
       if (result.m3u8) {
         bestResult = { server: s.name, ...result };
         break;
       }
       if (!bestResult) bestResult = { server: s.name, ...result };
-    } catch {}
+    } catch (e) {
+      attempts.push({ server: s.name, embedUrl: link, error: e.message });
+    }
   }
-  return bestResult;
+
+  return bestResult ? { ...bestResult, attempts } : { attempts };
 }
 
 // Proteksi SSRF: blokir localhost & IP privat, tapi izinkan domain CDN video mana pun
