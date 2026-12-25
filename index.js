@@ -5,18 +5,284 @@ const { Readable } = require("stream");
 const app = express();
 app.use(cors());
 
-const BASE_URL = "https://flixhqz.net";
+const FLIXHQZ_URL = "https://flixhqz.net";
 const SFLIX_API_URL = "https://api.wecollege.net";
 const SFLIX_ORIGIN = "https://sflixs.one";
-const SFLIX_SERVERS = [
-  "miami", "boise", "nashville", "chicago", "vegas", "reno", "oakland",
-  "seattle", "phoenix", "atlanta", "portland", "austin", "dallas",
-  "munich", "berlin", "paris", "delhi", "cancun",
-];
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-// Unpacker standar Dean Edwards eval(function(p,a,c,k,e,d)...)
+// Daftar semua server Sflix yang dicoba berurutan
+const SFLIX_SERVERS = [
+  "miami",
+  "boise",
+  "nashville",
+  "chicago",
+  "vegas",
+  "reno",
+  "oakland",
+  "seattle",
+  "phoenix",
+  "atlanta",
+  "portland",
+  "austin",
+  "dallas",
+  "munich",
+  "berlin",
+  "paris",
+  "delhi",
+  "cancun",
+];
+
+// Cache seed Sflix (berlaku ~30 detik per mediaId)
+const seedCache = new Map();
+
+// Konstanta dekripsi Sflix (wecollege.net)
+const K_TBL = [
+  1116352408, 1899447441, 3049323471, 3921009573,
+  961987163, 1508970993, 2453635748, 2870763221,
+  3624381080, 310598401, 607225278, 1426881987,
+  1925078388, 2162078206, 2614888103, 3248222580,
+];
+const MAGIC_BYTES = [109, 118, 109, 49]; // "mvm1"
+const isEvenProd = (n) => ((n * (n + 1)) & 1) === 0;
+const isOddProd = (n) => ((n * (n + 1)) & 1) === 1;
+
+function mix32(e) {
+  e >>>= 0;
+  e ^= e >>> 16;
+  e = Math.imul(e, 2246822507) >>> 0;
+  e ^= e >>> 13;
+  e = Math.imul(e, 3266489909) >>> 0;
+  return (e ^ (e >>> 16)) >>> 0;
+}
+
+function rotl32(e, t) {
+  e >>>= 0;
+  t &= 31;
+  return t === 0 ? e >>> 0 : ((e << t) | (e >>> (32 - t))) >>> 0;
+}
+
+function base64UrlToBytes(b64) {
+  const padded = b64
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .padEnd(4 * Math.ceil(b64.length / 4), "=");
+  return new Uint8Array(Buffer.from(padded, "base64"));
+}
+
+function initPrngState(seedStr, mediaId) {
+  if (isOddProd(seedStr.length)) {
+    const S = Array(256);
+    for (let i = 0; i < 256; i++) S[i] = i;
+    let a = 0;
+    for (let i = 0; i < 256; i++) {
+      a = (a + S[i] + seedStr.charCodeAt(i % seedStr.length)) & 255;
+      const tmp = S[i];
+      S[i] = S[a];
+      S[a] = tmp;
+    }
+    let acc = 1732584193;
+    for (let i = 0; i < seedStr.length; i++) {
+      acc = rotl32((acc ^ Math.imul(seedStr.charCodeAt(i), K_TBL[i & 15])) >>> 0, 5);
+    }
+    return { S, acc: mix32(acc) };
+  }
+
+  const S = Array(61);
+  let fnv = 2166136261;
+  for (let i = 0; i < seedStr.length; i++) {
+    fnv = Math.imul(fnv ^ seedStr.charCodeAt(i), 16777619) >>> 0;
+  }
+  let s = mix32(mix32(fnv) ^ mix32((Number(mediaId) >>> 0) ^ 2654435769)) >>> 0;
+  for (let i = 0; i < 8; i++) {
+    if (isEvenProd(i)) {
+      const idx = s % 61;
+      s = rotl32((s + 2654435769) >>> 0, 7 + (i & 7));
+      S[idx] = (s ^ mix32(s)) >>> 0;
+      s = mix32((s + idx) >>> 0);
+    } else {
+      S[i] = K_TBL[i & 15];
+    }
+  }
+  return { S, acc: mix32(2779096485 ^ s) >>> 0 };
+}
+
+function nextPrngWord(state, counter) {
+  const S = state.S;
+  let acc = state.acc;
+  const idx = acc % 61;
+  const mask = 0 - Number(idx in S);
+  const val = S[idx] >>> 0;
+  const mixed = (val ^ (Math.imul(2654435769, counter + 1) >>> 0)) >>> 0;
+  let l = (((acc ^ mixed) >>> 0) | ((acc & mixed & mask) >>> 0)) >>> 0;
+  l = (rotl32((l + acc) >>> 0, idx & 31) ^ rotl32(acc, Math.imul(idx, 7) & 31)) >>> 0;
+  acc = mix32((l + 2654435769) >>> 0);
+  S[idx] = acc >>> 0;
+  state.acc = acc;
+  return acc >>> 0;
+}
+
+function decryptSflixPayload(payloadB64, seedStr, mediaId) {
+  const bytes = base64UrlToBytes(payloadB64.trim());
+  const state = initPrngState(seedStr, mediaId);
+  const keystream = new Uint8Array(bytes.length);
+  let counter = 0;
+
+  for (let i = 0; i < bytes.length; ) {
+    const word = nextPrngWord(state, counter++);
+    keystream[i++] = word & 255;
+    if (i < bytes.length) keystream[i++] = (word >>> 8) & 255;
+    if (i < bytes.length) keystream[i++] = (word >>> 16) & 255;
+    if (i < bytes.length) keystream[i++] = (word >>> 24) & 255;
+  }
+
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] ^= keystream[i];
+  }
+  for (let i = 0; i < MAGIC_BYTES.length; i++) {
+    if (bytes[i] !== MAGIC_BYTES[i]) {
+      throw new Error("Sflix decrypt failed: bad seed or tampered payload");
+    }
+  }
+  return Buffer.from(bytes.subarray(MAGIC_BYTES.length)).toString("utf8");
+}
+
+async function getSflixSeed(mediaId, forceRefresh = false) {
+  const key = String(mediaId);
+  const now = Date.now();
+  const cached = seedCache.get(key);
+  if (!forceRefresh && cached && cached.expiresAt - 5000 > now) {
+    return cached.seed;
+  }
+
+  const res = await fetch(`${SFLIX_API_URL}/seed?mediaId=${encodeURIComponent(key)}`, {
+    headers: {
+      "User-Agent": UA,
+      Origin: SFLIX_ORIGIN,
+      Referer: SFLIX_ORIGIN + "/",
+    },
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!res.ok) throw new Error(`Sflix seed error: ${res.status}`);
+
+  const data = await res.json();
+  const ttlMs = data.ttlMs ?? data.ttl ?? 30000;
+  seedCache.set(key, { seed: data.seed, expiresAt: now + ttlMs });
+  return data.seed;
+}
+
+async function fetchSflixServer(server, info, type, season = 1, episode = 1) {
+  const run = async (forceRefresh = false) => {
+    const seed = await getSflixSeed(info.tmdbId, forceRefresh);
+    const params = new URLSearchParams({
+      title: info.title, // Jangan double-encode dengan encodeURIComponent
+      mediaType: type === "movie" ? "movie" : "tv",
+      year: info.year || "",
+      episodeId: String(episode),
+      seasonId: String(season),
+      tmdbId: String(info.tmdbId),
+      imdbId: info.imdbId || "",
+      seed,
+    });
+    if (info.totalSeasons) {
+      params.set("totalSeasons", String(info.totalSeasons));
+    }
+    if (server === "munich") {
+      params.set("language", "german");
+    }
+
+    const url = `${SFLIX_API_URL}/${server}/sources?${params.toString()}`;
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": UA,
+        Origin: SFLIX_ORIGIN,
+        Referer: SFLIX_ORIGIN + "/",
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) {
+      const err = new Error(`Sflix ${server} HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+
+    const encryptedText = await res.text();
+    const decryptedJson = decryptSflixPayload(encryptedText, seed, info.tmdbId);
+    return JSON.parse(decryptedJson);
+  };
+
+  try {
+    return await run(false);
+  } catch (err) {
+    if (err.status === 401) {
+      seedCache.delete(String(info.tmdbId));
+      return await run(true);
+    }
+    throw err;
+  }
+}
+
+async function resolveFromSflix(info, type, season = 1, episode = 1) {
+  const sflixErrors = [];
+  for (const server of SFLIX_SERVERS) {
+    try {
+      const data = await fetchSflixServer(server, info, type, season, episode);
+      let sources = Array.isArray(data.sources) ? data.sources : [];
+      if (server === "austin") {
+        sources = sources.filter((s) => s && s.quality === "English");
+      } else if (server === "delhi") {
+        sources = sources.filter((s) => s && s.quality === "Hindi");
+      }
+
+      const firstPlayable = sources.find((s) => s && (s.url || s.file || s.src));
+      if (firstPlayable) {
+        const m3u8 = firstPlayable.url || firstPlayable.file || firstPlayable.src;
+        return {
+          provider: "sflix",
+          server,
+          m3u8,
+          headers: {
+            Origin: SFLIX_ORIGIN,
+            Referer: SFLIX_ORIGIN + "/",
+          },
+          sources,
+          subtitles: Array.isArray(data.subtitles) ? data.subtitles : [],
+          ...(data.thumbnail ? { thumbnail: data.thumbnail } : {}),
+        };
+      }
+      sflixErrors.push(`${server}: no playable source`);
+    } catch (err) {
+      sflixErrors.push(`${server}: ${err.message}`);
+    }
+  }
+  console.error("Sflix failed:", sflixErrors);
+  return null;
+}
+
+// ======================= TMDB HELPER =======================
+
+async function getTmdbInfo(tmdbId, type) {
+  const apiKey = process.env.TMDB_API_KEY;
+  if (!apiKey) throw new Error("TMDB_API_KEY belum diset di Environment Variables");
+
+  const res = await fetch(
+    `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=external_ids`
+  );
+  if (!res.ok) throw new Error(`TMDB API error: ${res.status}`);
+
+  const data = await res.json();
+  const title = data.title || data.name || "";
+  const dateStr = data.release_date || data.first_air_date || "";
+  const year = dateStr ? dateStr.split("-")[0] : "";
+  const imdbId = data.imdb_id || data.external_ids?.imdb_id || "";
+  const totalSeasons = data.number_of_seasons || undefined;
+
+  if (!title) throw new Error("Judul tidak ditemukan di TMDB");
+  return { tmdbId, title, year, imdbId, totalSeasons };
+}
+
+// ======================= FALLBACK: FLIXHQZ.NET / VIDMOLY =======================
+
 function unpackDeanEdwards(packed) {
   const match = packed.match(
     /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',\s*(\d+),\s*(\d+),\s*'([\s\S]*?)'\.split\('\|'\)/
@@ -48,215 +314,6 @@ function unpackDeanEdwards(packed) {
   return p;
 }
 
-// Ambil judul & tahun resmi dari TMDB
-async function getTmdbInfo(tmdbId, type) {
-  const apiKey = process.env.TMDB_API_KEY;
-  if (!apiKey) throw new Error("TMDB_API_KEY belum diset di Environment Variables");
-
-  const res = await fetch(
-    `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=external_ids`
-  );
-  if (!res.ok) throw new Error(`TMDB API error: ${res.status}`);
-
-  const data = await res.json();
-  const title = data.title || data.name || "";
-  const dateStr = data.release_date || data.first_air_date || "";
-  const year = dateStr ? dateStr.split("-")[0] : "";
-  const imdbId = data.imdb_id || data.external_ids?.imdb_id || "";
-  const totalSeasons = data.number_of_seasons || undefined;
-
-  if (!title) throw new Error("Judul tidak ditemukan di TMDB");
-  return { tmdbId, title, year, imdbId, totalSeasons };
-}
-
-const SFLIX_K_TABLE = [
-  1116352408, 1899447441, 3049323471, 3921009573,
-  961987163, 1508970993, 2453635748, 2870763221,
-  3624381080, 310598401, 607225278, 1426881987,
-  1925078388, 2162078206, 2614888103, 3248222580,
-];
-const SFLIX_MAGIC_BYTES = [109, 118, 109, 49];
-const sflixSeedCache = new Map();
-
-function sflixMix32(value) {
-  value >>>= 0;
-  value ^= value >>> 16;
-  value = Math.imul(value, 2246822507) >>> 0;
-  value ^= value >>> 13;
-  value = Math.imul(value, 3266489909) >>> 0;
-  return (value ^ (value >>> 16)) >>> 0;
-}
-
-function sflixRotl32(value, shift) {
-  value >>>= 0;
-  shift &= 31;
-  return shift === 0 ? value >>> 0 : ((value << shift) | (value >>> (32 - shift))) >>> 0;
-}
-
-function sflixIsOdd(value) {
-  return ((value * (value + 1)) & 1) === 1;
-}
-
-function sflixIsEven(value) {
-  return ((value * (value + 1)) & 1) === 0;
-}
-
-function initSflixPrng(seedString, mediaId) {
-  if (sflixIsOdd(seedString.length)) {
-    const S = Array(256);
-    for (let i = 0; i < 256; i++) S[i] = i;
-
-    let index = 0;
-    for (let i = 0; i < 256; i++) {
-      index = (index + S[i] + seedString.charCodeAt(i % seedString.length)) & 255;
-      const tmp = S[i];
-      S[i] = S[index];
-      S[index] = tmp;
-    }
-
-    let acc = 1732584193;
-    for (let i = 0; i < seedString.length; i++) {
-      acc = sflixRotl32((acc ^ Math.imul(seedString.charCodeAt(i), SFLIX_K_TABLE[i & 15])) >>> 0, 5);
-    }
-    return { S, acc: sflixMix32(acc) };
-  }
-
-  const S = Array(61);
-  let fnv = 2166136261;
-  for (let i = 0; i < seedString.length; i++) {
-    fnv = Math.imul(fnv ^ seedString.charCodeAt(i), 16777619) >>> 0;
-  }
-
-  let seed = sflixMix32(sflixMix32(fnv) ^ sflixMix32((Number(mediaId) >>> 0) ^ 2654435769)) >>> 0;
-  for (let i = 0; i < 8; i++) {
-    if (sflixIsEven(i)) {
-      const idx = seed % 61;
-      seed = sflixRotl32((seed + 2654435769) >>> 0, 7 + (i & 7));
-      S[idx] = (seed ^ sflixMix32(seed)) >>> 0;
-      seed = sflixMix32((seed + idx) >>> 0);
-    } else {
-      S[i] = SFLIX_K_TABLE[i & 15];
-    }
-  }
-  return { S, acc: sflixMix32(2779096485 ^ seed) >>> 0 };
-}
-
-function nextSflixPrng(state, counter) {
-  const idx = state.acc % 61;
-  const mask = 0 - Number(idx in state.S);
-  const value = state.S[idx] >>> 0;
-  const mixed = (value ^ (Math.imul(2654435769, counter + 1) >>> 0)) >>> 0;
-  let word = (((state.acc ^ mixed) >>> 0) | ((state.acc & mixed & mask) >>> 0)) >>> 0;
-  word = (sflixRotl32((word + state.acc) >>> 0, idx & 31) ^ sflixRotl32(state.acc, Math.imul(idx, 7) & 31)) >>> 0;
-  const acc = sflixMix32((word + 2654435769) >>> 0);
-  state.S[idx] = acc >>> 0;
-  state.acc = acc;
-  return acc >>> 0;
-}
-
-function decryptSflixPayload(payloadBase64, seedString, mediaId) {
-  const padded = payloadBase64.trim().replace(/-/g, "+").replace(/_/g, "/")
-    .padEnd(4 * Math.ceil(payloadBase64.trim().length / 4), "=");
-  const bytes = new Uint8Array(Buffer.from(padded, "base64"));
-  const state = initSflixPrng(seedString, mediaId);
-  let counter = 0;
-
-  for (let i = 0; i < bytes.length;) {
-    const word = nextSflixPrng(state, counter++);
-    bytes[i++] ^= word & 255;
-    if (i < bytes.length) bytes[i++] ^= (word >>> 8) & 255;
-    if (i < bytes.length) bytes[i++] ^= (word >>> 16) & 255;
-    if (i < bytes.length) bytes[i++] ^= (word >>> 24) & 255;
-  }
-
-  for (let i = 0; i < SFLIX_MAGIC_BYTES.length; i++) {
-    if (bytes[i] !== SFLIX_MAGIC_BYTES[i]) {
-      throw new Error("Sflix decrypt gagal: seed tidak cocok atau payload rusak");
-    }
-  }
-  return Buffer.from(bytes.subarray(SFLIX_MAGIC_BYTES.length)).toString("utf8");
-}
-
-async function getSflixSeed(mediaId, forceRefresh = false) {
-  const key = String(mediaId);
-  const now = Date.now();
-  const cached = sflixSeedCache.get(key);
-  if (!forceRefresh && cached && cached.expiresAt - 5000 > now) return cached.seed;
-
-  const res = await fetch(`${SFLIX_API_URL}/seed?mediaId=${encodeURIComponent(key)}`, {
-    headers: { "User-Agent": UA, Origin: SFLIX_ORIGIN, Referer: SFLIX_ORIGIN + "/" },
-  });
-  if (!res.ok) throw new Error(`Sflix seed error: ${res.status}`);
-
-  const data = await res.json();
-  const ttlMs = data.ttlMs ?? data.ttl ?? 30000;
-  sflixSeedCache.set(key, { seed: data.seed, expiresAt: now + ttlMs });
-  return data.seed;
-}
-
-async function fetchSflixServer(server, info, type, season = 1, episode = 1) {
-  const run = async (forceRefresh = false) => {
-    const seed = await getSflixSeed(info.tmdbId, forceRefresh);
-    const params = new URLSearchParams({
-      title: encodeURIComponent(info.title),
-      mediaType: type === "movie" ? "movie" : "tv",
-      year: info.year || "",
-      episodeId: String(episode),
-      seasonId: String(season),
-      tmdbId: String(info.tmdbId),
-      imdbId: info.imdbId || "",
-      seed,
-    });
-    if (info.totalSeasons) params.set("totalSeasons", String(info.totalSeasons));
-
-    const res = await fetch(`${SFLIX_API_URL}/${server}/sources?${params.toString()}`, {
-      headers: { "User-Agent": UA, Origin: SFLIX_ORIGIN, Referer: SFLIX_ORIGIN + "/" },
-    });
-    if (!res.ok) {
-      const error = new Error(`Sflix ${server} HTTP ${res.status}`);
-      error.status = res.status;
-      throw error;
-    }
-
-    const encryptedText = await res.text();
-    const decryptedJson = decryptSflixPayload(encryptedText, seed, info.tmdbId);
-    return JSON.parse(decryptedJson);
-  };
-
-  try {
-    return await run(false);
-  } catch (err) {
-    if (err.status === 401) {
-      sflixSeedCache.delete(String(info.tmdbId));
-      return await run(true);
-    }
-    throw err;
-  }
-}
-
-async function resolveFromSflix(info, type, season = 1, episode = 1) {
-  for (const server of SFLIX_SERVERS) {
-    try {
-      const data = await fetchSflixServer(server, info, type, season, episode);
-      const sources = Array.isArray(data.sources) ? data.sources : [];
-      const playable = sources.find((source) => source && (source.url || source.file || source.src));
-      if (!playable) continue;
-
-      return {
-        provider: "sflix",
-        server,
-        m3u8: playable.url || playable.file || playable.src,
-        headers: { Origin: SFLIX_ORIGIN, Referer: SFLIX_ORIGIN + "/" },
-        sources,
-        subtitles: Array.isArray(data.subtitles) ? data.subtitles : [],
-        ...(data.thumbnail ? { thumbnail: data.thumbnail } : {}),
-      };
-    } catch {}
-  }
-  return null;
-}
-
-// 1. Smart Search di flixhqz.net (support /watch-movie/ & /watch-series/)
 async function searchFlixhqz(title, year, type) {
   const cleanFull = title.replace(/[:\-'".,!?]/g, " ").replace(/\s+/g, " ").trim();
   const words = cleanFull.split(" ");
@@ -274,11 +331,11 @@ async function searchFlixhqz(title, year, type) {
   const slugTarget = cleanFull.toLowerCase().replace(/\s+/g, "-");
 
   for (const kw of keywordCandidates) {
-    const searchUrl = `${BASE_URL}/search?keyword=${encodeURIComponent(kw)}`;
+    const searchUrl = `${FLIXHQZ_URL}/search?keyword=${encodeURIComponent(kw)}`;
     const res = await fetch(searchUrl, {
       headers: {
         "User-Agent": UA,
-        Referer: BASE_URL + "/",
+        Referer: FLIXHQZ_URL + "/",
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       },
     });
@@ -288,32 +345,30 @@ async function searchFlixhqz(title, year, type) {
     const links = [];
     let m;
     while ((m = regex.exec(html)) !== null) {
-      const full = m[1].startsWith("http") ? m[1] : `${BASE_URL}${m[1]}`;
+      const full = m[1].startsWith("http") ? m[1] : `${FLIXHQZ_URL}${m[1]}`;
       if (!links.includes(full)) links.push(full);
     }
 
     if (links.length) {
-      const best =
+      return (
         links.find((u) => u.includes(slugTarget) && year && u.includes(year)) ||
         links.find((u) => u.includes(slugTarget)) ||
         (year && links.find((u) => u.includes(year))) ||
-        links[0];
-      return best;
+        links[0]
+      );
     }
   }
 
-  // Fallback langsung ke slug umum jika search gagal
   if (type === "movie" && year) {
-    return `${BASE_URL}/watch-movie/${slugTarget}-${year}-online-subtitrat/`;
+    return `${FLIXHQZ_URL}/watch-movie/${slugTarget}-${year}-online-subtitrat/`;
   }
   if (type === "tv" && year) {
-    return `${BASE_URL}/watch-series/${slugTarget}-${year}-watch-online/`;
+    return `${FLIXHQZ_URL}/watch-series/${slugTarget}-${year}-watch-online/`;
   }
 
   throw new Error(`Tidak ada hasil ${type} untuk "${title}" di flixhqz.net`);
 }
 
-// Helper: ubah /watch-series/{slug}/ menjadi /episode/{slug}/s01-e01/
 function buildEpisodeUrl(watchUrl, season, episode) {
   const s = String(season).padStart(2, "0");
   const e = String(episode).padStart(2, "0");
@@ -322,12 +377,11 @@ function buildEpisodeUrl(watchUrl, season, episode) {
   return `${epBase}/s${s}-e${e}/`;
 }
 
-// 2. Ambil daftar server dari POST /ajax/ajax.php
 async function getServersFromWatchPage(watchUrl, season = null, episode = null) {
   const pageRes = await fetch(watchUrl, {
     headers: {
       "User-Agent": UA,
-      Referer: BASE_URL + "/",
+      Referer: FLIXHQZ_URL + "/",
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     },
   });
@@ -357,12 +411,12 @@ async function getServersFromWatchPage(watchUrl, season = null, episode = null) 
   if (season !== null) fd.append("season", String(season));
   if (episode !== null) fd.append("episode", String(episode));
 
-  const ajaxRes = await fetch(`${BASE_URL}/ajax/ajax.php`, {
+  const ajaxRes = await fetch(`${FLIXHQZ_URL}/ajax/ajax.php`, {
     method: "POST",
     headers: {
       "User-Agent": UA,
       Referer: watchUrl,
-      Origin: BASE_URL,
+      Origin: FLIXHQZ_URL,
       "X-Requested-With": "XMLHttpRequest",
       Accept: "application/json, text/javascript, */*; q=0.01",
     },
@@ -378,13 +432,11 @@ async function getServersFromWatchPage(watchUrl, season = null, episode = null) 
   }
 }
 
-// 3. Ambil subtitle dari URL sub.info / subget
 async function fetchSubtitlesFromParam(embedUrl) {
   try {
     const u = new URL(embedUrl);
     const subUrl = u.searchParams.get("sub.info") || u.searchParams.get("subget");
     if (!subUrl) return [];
-
     const res = await fetch(subUrl, { headers: { "User-Agent": UA } });
     if (!res.ok) return [];
     const data = await res.json();
@@ -394,7 +446,6 @@ async function fetchSubtitlesFromParam(embedUrl) {
   }
 }
 
-// 4. Ekstrak link .m3u8 dari halaman embed
 async function extractStreamFromEmbed(embedUrl, referer) {
   const res = await fetch(embedUrl, {
     headers: {
@@ -408,7 +459,6 @@ async function extractStreamFromEmbed(embedUrl, referer) {
   const normalized = html.replace(/\\\//g, "/");
 
   let m3u8Match = normalized.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
-
   if (!m3u8Match) {
     const packedBlocks = html.match(/eval\(function\(p,a,c,k,e,[dr]\)[\s\S]*?\)\s*\)/gi) || [];
     for (const block of packedBlocks) {
@@ -421,34 +471,34 @@ async function extractStreamFromEmbed(embedUrl, referer) {
     }
   }
 
-  let origin = BASE_URL;
+  let origin = FLIXHQZ_URL;
   try {
     origin = new URL(embedUrl).origin;
   } catch {}
 
   const subtitles = await fetchSubtitlesFromParam(embedUrl);
-
   return {
+    provider: "flixhqz",
     embedUrl,
-    headers: {
-      Origin: origin,
-      Referer: origin + "/",
-    },
+    headers: { Origin: origin, Referer: origin + "/" },
     m3u8: m3u8Match ? m3u8Match[0] : null,
     subtitles,
   };
 }
 
-// Pilih server terbaik yang menghasilkan .m3u8
-async function resolveBestStream(servers, watchUrl) {
+async function resolveFromFlixhqz(info, type, season = null, episode = null) {
+  const watchUrl = await searchFlixhqz(info.title, info.year, type);
+  const targetUrl =
+    type === "tv" ? buildEpisodeUrl(watchUrl, season, episode) : watchUrl;
+  const servers = await getServersFromWatchPage(targetUrl, season, episode);
+
   let bestResult = null;
   for (const s of servers) {
     const link = s?.link || s?.url || s?.embed || s?.src;
     if (!link || !/^https?:\/\//i.test(link)) continue;
     if (link.includes("videasy.net")) continue;
-
     try {
-      const result = await extractStreamFromEmbed(link, watchUrl);
+      const result = await extractStreamFromEmbed(link, targetUrl);
       if (result.m3u8) {
         bestResult = { server: s.name, ...result };
         break;
@@ -456,15 +506,21 @@ async function resolveBestStream(servers, watchUrl) {
       if (!bestResult) bestResult = { server: s.name, ...result };
     } catch {}
   }
-  return bestResult;
+
+  return {
+    ...(bestResult || { provider: "flixhqz", m3u8: null }),
+    watchUrl,
+    ...(type === "tv" ? { episodeUrl: targetUrl } : {}),
+    servers,
+  };
 }
 
-// Proteksi SSRF: blokir localhost & IP privat, izinkan CDN video
+// ======================= PROXY HLS STREAMING =======================
+
 function isSafeProxyUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-
     const host = parsed.hostname.toLowerCase();
     if (
       host === "localhost" ||
@@ -475,163 +531,206 @@ function isSafeProxyUrl(rawUrl) {
     ) {
       return false;
     }
-
     return true;
   } catch {
     return false;
   }
 }
 
-// Proxy HLS (.m3u8 & .ts) dengan Streaming Pipe + Range Header
+function rewriteM3u8(playlist, baseUrl, referer, proxyOrigin) {
+  const toProxy = (target) => {
+    try {
+      const absolute = new URL(target, baseUrl).href;
+      if (!isSafeProxyUrl(absolute)) return target;
+      return `${proxyOrigin}/proxy?url=${encodeURIComponent(absolute)}&referer=${encodeURIComponent(referer)}`;
+    } catch {
+      return target;
+    }
+  };
+
+  return playlist
+    .split("\n")
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith("#")) {
+        return line.replace(/URI="([^"]+)"/gi, (_m, uri) => `URI="${toProxy(uri)}"`);
+      }
+      return toProxy(trimmed);
+    })
+    .join("\n");
+}
+
 app.get("/proxy", async (req, res) => {
+  const targetUrl = String(req.query.url || "");
+  const referer = String(req.query.referer || SFLIX_ORIGIN + "/");
+
+  if (!targetUrl || !isSafeProxyUrl(targetUrl)) {
+    return res.status(400).json({ error: "URL proxy tidak valid atau diblokir" });
+  }
+
+  let origin = SFLIX_ORIGIN;
   try {
-    const targetUrl = req.query.url;
-    const referer = req.query.referer || "https://kaembed.net/";
+    origin = new URL(referer).origin;
+  } catch {}
 
-    if (!targetUrl || !isSafeProxyUrl(targetUrl)) {
-      return res.status(403).send("URL tidak diizinkan oleh proxy");
-    }
+  const headers = {
+    "User-Agent": UA,
+    Referer: referer,
+    Origin: origin,
+    Accept: "*/*",
+  };
+  if (req.headers.range) {
+    headers.Range = req.headers.range;
+  }
 
-    const safeReferer = isSafeProxyUrl(referer) ? referer : "https://kaembed.net/";
-    const origin = new URL(safeReferer).origin;
-
-    const headers = {
-      "User-Agent": UA,
-      Referer: safeReferer,
-      Origin: origin,
-    };
-    if (req.headers.range) {
-      headers.Range = req.headers.range;
-    }
-
+  try {
     const upstream = await fetch(targetUrl, {
       headers,
       redirect: "follow",
     });
 
     if (!upstream.ok && upstream.status !== 206) {
-      return res.status(upstream.status).send(`Upstream error: ${upstream.status}`);
+      return res.status(upstream.status).json({
+        error: `Upstream error: ${upstream.status}`,
+      });
     }
 
-    const contentType = upstream.headers.get("content-type") || "application/octet-stream";
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Content-Type", contentType);
+    const contentType = upstream.headers.get("content-type") || "";
+    const isPlaylist =
+      /mpegurl/i.test(contentType) || /\.m3u8?(\?|$)/i.test(targetUrl);
 
-    if (upstream.headers.get("content-range")) {
-      res.setHeader("Content-Range", upstream.headers.get("content-range"));
-    }
-    if (upstream.headers.get("accept-ranges")) {
-      res.setHeader("Accept-Ranges", upstream.headers.get("accept-ranges"));
-    }
-
-    res.status(upstream.status);
-
-    if (targetUrl.includes(".m3u8") || contentType.includes("mpegurl")) {
+    if (isPlaylist) {
       const text = await upstream.text();
-      const base = new URL(upstream.url || targetUrl);
-      const rewritten = text
-        .split("\n")
-        .map((line) => {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith("#")) return line;
-          const absUrl = trimmed.startsWith("http")
-            ? trimmed
-            : new URL(trimmed, base).toString();
-          return `/proxy?url=${encodeURIComponent(absUrl)}&referer=${encodeURIComponent(safeReferer)}`;
-        })
-        .join("\n");
+      const proto = req.headers["x-forwarded-proto"] || req.protocol || "https";
+      const host = req.headers["x-forwarded-host"] || req.get("host");
+      const proxyOrigin = `${proto}://${host}`;
+      const rewritten = rewriteM3u8(text, upstream.url || targetUrl, referer, proxyOrigin);
+
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Access-Control-Allow-Origin", "*");
       return res.send(rewritten);
     }
 
-    if (upstream.body) {
-      Readable.fromWeb(upstream.body).pipe(res);
-    } else {
-      const arrayBuffer = await upstream.arrayBuffer();
-      res.send(Buffer.from(arrayBuffer));
-    }
+    res.status(upstream.status);
+    res.setHeader("Content-Type", contentType || "application/octet-stream");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    const contentLength = upstream.headers.get("content-length");
+    if (contentLength) res.setHeader("Content-Length", contentLength);
+    const contentRange = upstream.headers.get("content-range");
+    if (contentRange) res.setHeader("Content-Range", contentRange);
+    const acceptRanges = upstream.headers.get("accept-ranges");
+    if (acceptRanges) res.setHeader("Accept-Ranges", acceptRanges);
+
+    if (!upstream.body) return res.end();
+    return Readable.fromWeb(upstream.body).pipe(res);
   } catch (err) {
-    res.status(500).send(`Proxy error: ${err.message}`);
+    return res.status(502).json({
+      error: "Gagal melakukan proxy stream",
+      detail: err?.message || String(err),
+    });
   }
 });
 
-// Health check
-app.get("/", (req, res) => {
+// ======================= ROUTES =======================
+
+app.get("/", (_req, res) => {
   res.json({
-    api: "NOCTIS Custom FlixHQz Scraper API",
-    baseUrl: BASE_URL,
+    ok: true,
+    service: "NOCTIS scraper-film API",
+    providers: ["sflix", "flixhqz"],
     endpoints: {
-      movie: "/movie/{tmdb_id}",
-      tv: "/tv/{tmdb_id}/{season}/{episode}",
-      proxy: "/proxy?url={m3u8_url}&referer={referer}",
+      movie: "/movie/:tmdbId",
+      tv: "/tv/:tmdbId/:season/:episode",
+      proxy: "/proxy?url=...&referer=...",
     },
   });
 });
 
-// Endpoint Movie: GET /movie/:tmdbId
 app.get("/movie/:tmdbId", async (req, res) => {
-  try {
-    const info = await getTmdbInfo(req.params.tmdbId, "movie");
-    const sflixResult = await resolveFromSflix(info, "movie");
+  const { tmdbId } = req.params;
+  if (!/^\d+$/.test(tmdbId)) {
+    return res.status(400).json({ error: "tmdbId harus berupa angka" });
+  }
 
-    let flixhqzResult = null;
-    let watchUrl = null;
-    let servers = [];
-    if (!sflixResult) {
-      watchUrl = await searchFlixhqz(info.title, info.year, "movie");
-      servers = await getServersFromWatchPage(watchUrl);
-      flixhqzResult = await resolveBestStream(servers, watchUrl);
+  try {
+    const info = await getTmdbInfo(tmdbId, "movie");
+
+    // 1. Primary: Sflix
+    const sflix = await resolveFromSflix(info, "movie", 1, 1);
+    if (sflix?.m3u8) {
+      return res.json({
+        title: info.title,
+        year: info.year,
+        ...sflix,
+      });
     }
 
-    res.json({
+    // 2. Fallback: Flixhqz / Vidmoly
+    const fallback = await resolveFromFlixhqz(info, "movie");
+    return res.json({
       title: info.title,
       year: info.year,
-      ...(watchUrl ? { watchUrl } : {}),
-      ...(sflixResult || flixhqzResult || {}),
-      ...(servers.length ? { servers } : {}),
+      ...fallback,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return res.status(500).json({
+      title: null,
+      m3u8: null,
+      error: err?.message || "Gagal mengambil stream movie",
+    });
   }
 });
 
-// Endpoint TV Series: GET /tv/:tmdbId/:season/:episode
 app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
-  try {
-    const { tmdbId, season, episode } = req.params;
-    const seasonNumber = Number(season);
-    const episodeNumber = Number(episode);
-    const info = await getTmdbInfo(tmdbId, "tv");
-    const sflixResult = await resolveFromSflix(info, "tv", seasonNumber, episodeNumber);
+  const { tmdbId, season, episode } = req.params;
+  const s = Number(season);
+  const e = Number(episode);
 
-    let flixhqzResult = null;
-    let watchUrl = null;
-    let episodeUrl = null;
-    let servers = [];
-    if (!sflixResult) {
-      watchUrl = await searchFlixhqz(info.title, info.year, "tv");
-      episodeUrl = buildEpisodeUrl(watchUrl, seasonNumber, episodeNumber);
-      servers = await getServersFromWatchPage(episodeUrl, seasonNumber, episodeNumber);
-      flixhqzResult = await resolveBestStream(servers, episodeUrl);
+  if (!/^\d+$/.test(tmdbId) || !Number.isInteger(s) || s < 1 || !Number.isInteger(e) || e < 1) {
+    return res.status(400).json({ error: "Parameter tmdbId/season/episode tidak valid" });
+  }
+
+  try {
+    const info = await getTmdbInfo(tmdbId, "tv");
+
+    // 1. Primary: Sflix
+    const sflix = await resolveFromSflix(info, "tv", s, e);
+    if (sflix?.m3u8) {
+      return res.json({
+        title: info.title,
+        year: info.year,
+        season: s,
+        episode: e,
+        ...sflix,
+      });
     }
 
-    res.json({
+    // 2. Fallback: Flixhqz / Vidmoly
+    const fallback = await resolveFromFlixhqz(info, "tv", s, e);
+    return res.json({
       title: info.title,
       year: info.year,
-      season: seasonNumber,
-      episode: episodeNumber,
-      ...(watchUrl ? { watchUrl } : {}),
-      ...(episodeUrl ? { episodeUrl } : {}),
-      ...(sflixResult || flixhqzResult || {}),
-      ...(servers.length ? { servers } : {}),
+      season: s,
+      episode: e,
+      ...fallback,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return res.status(500).json({
+      title: null,
+      m3u8: null,
+      error: err?.message || "Gagal mengambil stream TV series",
+    });
   }
 });
 
-if (process.env.VERCEL !== "1") {
-  const PORT = process.env.PORT || 3001;
-  app.listen(PORT, () => console.log(`NOCTIS FlixHQz API jalan di http://localhost:${PORT}`));
+// Untuk dijalankan lokal
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log(`Scraper API jalan di http://localhost:${PORT}`));
 }
 
+// Export untuk Vercel Serverless
 module.exports = app;
