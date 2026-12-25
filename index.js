@@ -743,22 +743,18 @@ app.get("/", (_req, res) => {
 });
 
 app.get("/movie/:tmdbId", async (req, res) => {
-  const { tmdbId } = req.params;
-  if (!/^\d+$/.test(tmdbId)) {
-    return res.status(400).json({ error: "tmdbId harus berupa angka" });
-  }
-
-  try {
-    const info = await getTmdbInfo(tmdbId, "movie");
-
-    // Jalankan Sflix + FlixHQz + Wyzie Subs secara paralel
-    const [sflix, fallback, wyzieSubs] = await Promise.all([
+      // Jalankan Sflix + FlixHQz + Wyzie Subs secara paralel
+    const [sflix, fallback, wyzieRes] = await Promise.all([
       resolveFromSflix(info, "movie", 1, 1),
       resolveFromFlixhqz(info, "movie").catch(() => null),
-      fetchWyzieSubtitles(tmdbId, "movie"),
+      fetchWyzieSubtitles(info, "movie"),
     ]);
 
-    const subtitles = mergeSubtitles(sflix?.subtitles, fallback?.subtitles, wyzieSubs);
+    const subtitles = mergeSubtitles(
+      sflix?.subtitles,
+      fallback?.subtitles,
+      Array.isArray(wyzieRes) ? wyzieRes : wyzieRes?.subs || []
+    );
 
     // 1. Primary: Sflix
     if (sflix?.m3u8) {
