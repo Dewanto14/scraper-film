@@ -79,7 +79,11 @@ async function searchFlixhqz(title, year, type) {
   for (const kw of keywordCandidates) {
     const searchUrl = `${BASE_URL}/search?keyword=${encodeURIComponent(kw)}`;
     const res = await fetch(searchUrl, {
-      headers: { "User-Agent": UA, Referer: BASE_URL + "/" },
+      headers: {
+        "User-Agent": UA,
+        Referer: BASE_URL + "/",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
     });
     if (!res.ok) continue;
 
@@ -113,9 +117,13 @@ async function searchFlixhqz(title, year, type) {
 }
 
 // 2. Ambil daftar server dari POST /ajax/ajax.php
-async function getServersFromWatchPage(watchUrl) {
+async function getServersFromWatchPage(watchUrl, season = null, episode = null) {
   const pageRes = await fetch(watchUrl, {
-    headers: { "User-Agent": UA, Referer: BASE_URL + "/" },
+    headers: {
+      "User-Agent": UA,
+      Referer: BASE_URL + "/",
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    },
   });
   const html = await pageRes.text();
 
@@ -140,6 +148,8 @@ async function getServersFromWatchPage(watchUrl) {
 
   const fd = new FormData();
   fd.append("players", token);
+  if (season !== null) fd.append("season", String(season));
+  if (episode !== null) fd.append("episode", String(episode));
 
   const ajaxRes = await fetch(`${BASE_URL}/ajax/ajax.php`, {
     method: "POST",
@@ -148,12 +158,18 @@ async function getServersFromWatchPage(watchUrl) {
       Referer: watchUrl,
       Origin: BASE_URL,
       "X-Requested-With": "XMLHttpRequest",
+      Accept: "application/json, text/javascript, */*; q=0.01",
     },
     body: fd,
   });
 
-  const json = await ajaxRes.json();
-  return Array.isArray(json) ? json : json ? [json] : [];
+  const text = await ajaxRes.text();
+  try {
+    const json = JSON.parse(text);
+    return Array.isArray(json) ? json : json ? [json] : [];
+  } catch {
+    throw new Error(`Response ajax.php bukan JSON (status ${ajaxRes.status})`);
+  }
 }
 
 // 3. Ambil subtitle dari URL sub.info / subget
@@ -172,20 +188,26 @@ async function fetchSubtitlesFromParam(embedUrl) {
   }
 }
 
-// 4. Ekstrak link .m3u8 dari halaman embed
+// 4. Ekstrak link .m3u8 dari halaman embed + debug sementara jika gagal
 async function extractStreamFromEmbed(embedUrl, referer) {
   const res = await fetch(embedUrl, {
-    headers: { "User-Agent": UA, Referer: referer },
+    headers: {
+      "User-Agent": UA,
+      Referer: referer,
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    },
+    redirect: "follow",
   });
   const html = await res.text();
+  const normalized = html.replace(/\\\//g, "/");
 
-  let m3u8Match = html.match(/https?:\/\/[^"'\\\s]+\.m3u8[^"'\\\s]*/i);
+  let m3u8Match = normalized.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
 
   if (!m3u8Match) {
-    const packedBlocks = html.match(/eval\(function\(p,a,c,k,e,[dr]\)[\s\S]*?<\/script>/gi) || [];
+    const packedBlocks = html.match(/eval\(function\(p,a,c,k,e,[dr]\)[\s\S]*?\)\s*\)/gi) || [];
     for (const block of packedBlocks) {
-      const unpacked = unpackDeanEdwards(block);
-      const found = unpacked.match(/https?:\/\/[^"'\\\s]+\.m3u8[^"'\\\s]*/i);
+      const unpacked = unpackDeanEdwards(block).replace(/\\\//g, "/");
+      const found = unpacked.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
       if (found) {
         m3u8Match = found;
         break;
@@ -206,8 +228,20 @@ async function extractStreamFromEmbed(embedUrl, referer) {
       Origin: origin,
       Referer: origin + "/",
     },
-    m3u8: m3u8Match ? m3u8Match[0].replace(/\\/g, "") : null,
+    m3u8: m3u8Match ? m3u8Match[0] : null,
     subtitles,
+    // Debug sementara kalau m3u8 masih null
+    ...(!m3u8Match
+      ? {
+          debug: {
+            status: res.status,
+            finalUrl: res.url,
+            htmlLength: html.length,
+            hasEval: html.includes("eval(function(p,a,c,k,e"),
+            preview: html.slice(0, 300),
+          },
+        }
+      : {}),
   };
 }
 
@@ -231,20 +265,49 @@ async function resolveBestStream(servers, watchUrl) {
   return bestResult;
 }
 
-// Proxy HLS (.m3u8 & .ts) agar bebas 403/CORS & tidak buffering muter
+// Proteksi SSRF: blokir localhost & IP privat, tapi izinkan domain CDN video mana pun
+function isSafeProxyUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host.endsWith(".local") ||
+      /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(host)
+    ) {
+      return false;
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Proxy HLS (.m3u8 & .ts)
 app.get("/proxy", async (req, res) => {
   try {
     const targetUrl = req.query.url;
     const referer = req.query.referer || "https://kaembed.net/";
-    if (!targetUrl) return res.status(400).send("Parameter url wajib diisi");
 
-    const origin = new URL(referer).origin;
+    if (!targetUrl || !isSafeProxyUrl(targetUrl)) {
+      return res.status(403).send("URL tidak diizinkan oleh proxy");
+    }
+
+    const safeReferer = isSafeProxyUrl(referer) ? referer : "https://kaembed.net/";
+    const origin = new URL(safeReferer).origin;
+
     const upstream = await fetch(targetUrl, {
       headers: {
         "User-Agent": UA,
-        Referer: referer,
+        Referer: safeReferer,
         Origin: origin,
       },
+      redirect: "follow",
     });
 
     if (!upstream.ok) {
@@ -257,7 +320,7 @@ app.get("/proxy", async (req, res) => {
 
     if (targetUrl.includes(".m3u8") || contentType.includes("mpegurl")) {
       const text = await upstream.text();
-      const base = new URL(targetUrl);
+      const base = new URL(upstream.url || targetUrl);
       const rewritten = text
         .split("\n")
         .map((line) => {
@@ -266,7 +329,7 @@ app.get("/proxy", async (req, res) => {
           const absUrl = trimmed.startsWith("http")
             ? trimmed
             : new URL(trimmed, base).toString();
-          return `/proxy?url=${encodeURIComponent(absUrl)}&referer=${encodeURIComponent(referer)}`;
+          return `/proxy?url=${encodeURIComponent(absUrl)}&referer=${encodeURIComponent(safeReferer)}`;
         })
         .join("\n");
       return res.send(rewritten);
@@ -318,7 +381,7 @@ app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
     const { tmdbId, season, episode } = req.params;
     const { title, year } = await getTmdbInfo(tmdbId, "tv");
     const watchUrl = await searchFlixhqz(title, year, "tv");
-    const servers = await getServersFromWatchPage(watchUrl);
+    const servers = await getServersFromWatchPage(watchUrl, season, episode);
     const bestResult = await resolveBestStream(servers, watchUrl);
 
     res.json({
