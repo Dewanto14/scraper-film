@@ -11,6 +11,17 @@ const SFLIX_ORIGIN = "https://www.vidy.st";
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+const SFLIX_HEADERS = {
+  "User-Agent": UA,
+  Accept: "*/*",
+  "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
+  Origin: SFLIX_ORIGIN,
+  Referer: SFLIX_ORIGIN + "/",
+  "Sec-Fetch-Dest": "empty",
+  "Sec-Fetch-Mode": "cors",
+  "Sec-Fetch-Site": "cross-site",
+};
+
 // Daftar server utama Sflix yang dicoba berurutan
 const SFLIX_SERVERS = [
   "miami",
@@ -146,11 +157,7 @@ async function getSflixSeed(mediaId, forceRefresh = false) {
   }
 
   const res = await fetch(`${SFLIX_API_URL}/seed?mediaId=${encodeURIComponent(key)}`, {
-    headers: {
-      "User-Agent": UA,
-      Origin: SFLIX_ORIGIN,
-      Referer: SFLIX_ORIGIN + "/",
-    },
+    headers: SFLIX_HEADERS,
     signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) throw new Error(`Sflix seed error: ${res.status}`);
@@ -183,11 +190,7 @@ async function fetchSflixServer(server, info, type, season = 1, episode = 1) {
 
     const url = `${SFLIX_API_URL}/${server}/sources?${params.toString()}`;
     const res = await fetch(url, {
-      headers: {
-        "User-Agent": UA,
-        Origin: SFLIX_ORIGIN,
-        Referer: SFLIX_ORIGIN + "/",
-      },
+      headers: SFLIX_HEADERS,
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) {
