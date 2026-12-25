@@ -117,6 +117,15 @@ async function searchFlixhqz(title, year, type) {
   throw new Error(`Tidak ada hasil ${type} untuk "${title}" di flixhqz.net`);
 }
 
+// Helper: ubah /watch-series/{slug}/ menjadi /episode/{slug}/s01-e01/
+function buildEpisodeUrl(watchUrl, season, episode) {
+  const s = String(season).padStart(2, "0");
+  const e = String(episode).padStart(2, "0");
+  const cleanUrl = watchUrl.replace(/\/+$/, "");
+  const epBase = cleanUrl.replace("/watch-series/", "/episode/");
+  return `${epBase}/s${s}-e${e}/`;
+}
+
 // 2. Ambil daftar server dari POST /ajax/ajax.php
 async function getServersFromWatchPage(watchUrl, season = null, episode = null) {
   const pageRes = await fetch(watchUrl, {
@@ -387,8 +396,10 @@ app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
     const { tmdbId, season, episode } = req.params;
     const { title, year } = await getTmdbInfo(tmdbId, "tv");
     const watchUrl = await searchFlixhqz(title, year, "tv");
-    const servers = await getServersFromWatchPage(watchUrl, season, episode);
-    const bestResult = await resolveBestStream(servers, watchUrl);
+    const episodeUrl = buildEpisodeUrl(watchUrl, season, episode);
+
+    const servers = await getServersFromWatchPage(episodeUrl, season, episode);
+    const bestResult = await resolveBestStream(servers, episodeUrl);
 
     res.json({
       title,
@@ -396,6 +407,7 @@ app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
       season: Number(season),
       episode: Number(episode),
       watchUrl,
+      episodeUrl,
       ...(bestResult || {}),
       servers,
     });
