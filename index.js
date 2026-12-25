@@ -796,13 +796,17 @@ app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
     const info = await getTmdbInfo(tmdbId, "tv");
 
     // Jalankan Sflix + FlixHQz + Wyzie Subs secara paralel
-    const [sflix, fallback, wyzieSubs] = await Promise.all([
+    const [sflix, fallback, wyzieRes] = await Promise.all([
       resolveFromSflix(info, "tv", s, e),
       resolveFromFlixhqz(info, "tv", s, e).catch(() => null),
-      fetchWyzieSubtitles(tmdbId, "tv", s, e),
+      fetchWyzieSubtitles(info, "tv", s, e),
     ]);
 
-    const subtitles = mergeSubtitles(sflix?.subtitles, fallback?.subtitles, wyzieSubs);
+    const subtitles = mergeSubtitles(
+      sflix?.subtitles,
+      fallback?.subtitles,
+      Array.isArray(wyzieRes) ? wyzieRes : wyzieRes?.subs || []
+    );
 
     // 1. Primary: Sflix
     if (sflix?.m3u8) {
