@@ -8,6 +8,7 @@ app.use(cors());
 const FLIXHQZ_URL = "https://flixhqz.net";
 const SFLIX_API_URL = "https://api.wecollege.net";
 const SFLIX_ORIGIN = "https://www.vidy.st";
+const WYZIE_SUBS_URL = "https://sub.wyzie.ru";
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -252,6 +253,70 @@ async function resolveFromSflix(info, type, season = 1, episode = 1) {
   return { m3u8: null, sflixErrors };
 }
 
+// ======================= WYZIE SUBS & MERGER =======================
+
+async function fetchWyzieSubtitles(tmdbId, type, season = null, episode = null) {
+  try {
+    const params = new URLSearchParams({ id: String(tmdbId) });
+    if (type === "tv" && season && episode) {
+      params.set("season", String(season));
+      params.set("episode", String(episode));
+    }
+    const res = await fetch(`${WYZIE_SUBS_URL}/search?${params.toString()}`, {
+      headers: { "User-Agent": UA, Accept: "application/json" },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    if (!Array.isArray(data)) return [];
+
+    return data
+      .filter((s) => s && (s.url || s.file))
+      .map((s) => ({
+        file: s.url || s.file,
+        label: s.display || s.language || s.lang || "Subtitle",
+        kind: "captions",
+        source: "wyzie",
+        format: s.format || (String(s.url || s.file).includes(".srt") ? "srt" : "vtt"),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function mergeSubtitles(sflixSubs = [], flixhqzSubs = [], wyzieSubs = []) {
+  const seen = new Set();
+  const tagged = [
+    ...(Array.isArray(sflixSubs) ? sflixSubs.map((s) => ({ ...s, source: s.source || "sflix" })) : []),
+    ...(Array.isArray(flixhqzSubs) ? flixhqzSubs.map((s) => ({ ...s, source: s.source || "flixhqz" })) : []),
+    ...(Array.isArray(wyzieSubs) ? wyzieSubs : []),
+  ];
+
+  const merged = [];
+  for (const sub of tagged) {
+    const file = sub?.file || sub?.url;
+    if (!file || seen.has(file)) continue;
+    seen.add(file);
+    merged.push({
+      file,
+      label: sub.label || sub.lang || "Unknown",
+      kind: sub.kind || "captions",
+      source: sub.source,
+      ...(sub.default ? { default: true } : {}),
+      ...(sub.format ? { format: sub.format } : {}),
+    });
+  }
+
+  // Prioritaskan Indonesian & English di paling atas
+  const rank = (label = "") => {
+    const l = label.toLowerCase();
+    if (l.includes("indonesia") || l.includes("[ind]")) return 0;
+    if (l.includes("english") || l.includes("[eng]")) return 1;
+    return 2;
+  };
+  return merged.sort((a, b) => rank(a.label) - rank(b.label));
+}
+
 // ======================= TMDB HELPER =======================
 
 async function getTmdbInfo(tmdbId, type) {
@@ -331,6 +396,7 @@ async function searchFlixhqz(title, year, type) {
         Referer: FLIXHQZ_URL + "/",
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       },
+      signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) continue;
 
@@ -377,6 +443,7 @@ async function getServersFromWatchPage(watchUrl, season = null, episode = null) 
       Referer: FLIXHQZ_URL + "/",
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     },
+    signal: AbortSignal.timeout(4000),
   });
   const html = await pageRes.text();
 
@@ -414,6 +481,7 @@ async function getServersFromWatchPage(watchUrl, season = null, episode = null) 
       Accept: "application/json, text/javascript, */*; q=0.01",
     },
     body: fd,
+    signal: AbortSignal.timeout(4000),
   });
 
   const text = await ajaxRes.text();
@@ -430,7 +498,10 @@ async function fetchSubtitlesFromParam(embedUrl) {
     const u = new URL(embedUrl);
     const subUrl = u.searchParams.get("sub.info") || u.searchParams.get("subget");
     if (!subUrl) return [];
-    const res = await fetch(subUrl, { headers: { "User-Agent": UA } });
+    const res = await fetch(subUrl, {
+      headers: { "User-Agent": UA },
+      signal: AbortSignal.timeout(4000),
+    });
     if (!res.ok) return [];
     const data = await res.json();
     return Array.isArray(data) ? data : [];
@@ -447,6 +518,7 @@ async function extractStreamFromEmbed(embedUrl, referer) {
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     },
     redirect: "follow",
+    signal: AbortSignal.timeout(4000),
   });
   const html = await res.text();
   const normalized = html.replace(/\\\//g, "/");
@@ -501,7 +573,7 @@ async function resolveFromFlixhqz(info, type, season = null, episode = null) {
   }
 
   return {
-    ...(bestResult || { provider: "flixhqz", m3u8: null }),
+    ...(bestResult || { provider: "flixhqz", m3u8: null, subtitles: [] }),
     watchUrl,
     ...(type === "tv" ? { episodeUrl: targetUrl } : {}),
     servers,
@@ -634,6 +706,7 @@ app.get("/", (_req, res) => {
     ok: true,
     service: "NOCTIS scraper-film API",
     providers: ["sflix", "flixhqz"],
+    subtitleSources: ["sflix", "flixhqz", "wyzie"],
     endpoints: {
       movie: "/movie/:tmdbId",
       tv: "/tv/:tmdbId/:season/:episode",
@@ -651,23 +724,32 @@ app.get("/movie/:tmdbId", async (req, res) => {
   try {
     const info = await getTmdbInfo(tmdbId, "movie");
 
+    // Jalankan Sflix + FlixHQz + Wyzie Subs secara paralel
+    const [sflix, fallback, wyzieSubs] = await Promise.all([
+      resolveFromSflix(info, "movie", 1, 1),
+      resolveFromFlixhqz(info, "movie").catch(() => null),
+      fetchWyzieSubtitles(tmdbId, "movie"),
+    ]);
+
+    const subtitles = mergeSubtitles(sflix?.subtitles, fallback?.subtitles, wyzieSubs);
+
     // 1. Primary: Sflix
-    const sflix = await resolveFromSflix(info, "movie", 1, 1);
     if (sflix?.m3u8) {
       return res.json({
         title: info.title,
         year: info.year,
         ...sflix,
+        subtitles,
       });
     }
 
     // 2. Fallback: Flixhqz / Vidmoly
-    const fallback = await resolveFromFlixhqz(info, "movie");
     return res.json({
       title: info.title,
       year: info.year,
       sflixErrors: sflix?.sflixErrors || [],
-      ...fallback,
+      ...(fallback || { provider: "flixhqz", m3u8: null }),
+      subtitles,
     });
   } catch (err) {
     return res.status(500).json({
@@ -690,8 +772,16 @@ app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
   try {
     const info = await getTmdbInfo(tmdbId, "tv");
 
+    // Jalankan Sflix + FlixHQz + Wyzie Subs secara paralel
+    const [sflix, fallback, wyzieSubs] = await Promise.all([
+      resolveFromSflix(info, "tv", s, e),
+      resolveFromFlixhqz(info, "tv", s, e).catch(() => null),
+      fetchWyzieSubtitles(tmdbId, "tv", s, e),
+    ]);
+
+    const subtitles = mergeSubtitles(sflix?.subtitles, fallback?.subtitles, wyzieSubs);
+
     // 1. Primary: Sflix
-    const sflix = await resolveFromSflix(info, "tv", s, e);
     if (sflix?.m3u8) {
       return res.json({
         title: info.title,
@@ -699,18 +789,19 @@ app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
         season: s,
         episode: e,
         ...sflix,
+        subtitles,
       });
     }
 
     // 2. Fallback: Flixhqz / Vidmoly
-    const fallback = await resolveFromFlixhqz(info, "tv", s, e);
     return res.json({
       title: info.title,
       year: info.year,
       season: s,
       episode: e,
       sflixErrors: sflix?.sflixErrors || [],
-      ...fallback,
+      ...(fallback || { provider: "flixhqz", m3u8: null }),
+      subtitles,
     });
   } catch (err) {
     return res.status(500).json({
