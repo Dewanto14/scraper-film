@@ -743,6 +743,14 @@ app.get("/", (_req, res) => {
 });
 
 app.get("/movie/:tmdbId", async (req, res) => {
+  const { tmdbId } = req.params;
+  if (!/^\d+$/.test(tmdbId)) {
+    return res.status(400).json({ error: "tmdbId harus berupa angka" });
+  }
+
+  try {
+    const info = await getTmdbInfo(tmdbId, "movie");
+
       // Jalankan Sflix + FlixHQz + Wyzie Subs secara paralel
     const [sflix, fallback, wyzieRes] = await Promise.all([
       resolveFromSflix(info, "movie", 1, 1),
