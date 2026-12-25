@@ -8,7 +8,7 @@ const BASE_URL = "https://flixhqz.net";
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-// Unpacker standar untuk script obfuscated eval(function(p,a,c,k,e,d)...)
+// Unpacker standar Dean Edwards eval(function(p,a,c,k,e,d)...)
 function unpackDeanEdwards(packed) {
   const match = packed.match(
     /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',\s*(\d+),\s*(\d+),\s*'([\s\S]*?)'\.split\('\|'\)/
@@ -59,32 +59,57 @@ async function getTmdbInfo(tmdbId, type) {
   return { title, year };
 }
 
-// 1. Search film/series di flixhqz.net/search?keyword=...
+// 1. Smart Search di flixhqz.net (support /watch-movie/ & /watch-series/)
 async function searchFlixhqz(title, year, type) {
-  const keyword = title.replace(/[:\-]/g, " ").replace(/\s+/g, " ").trim();
-  const searchUrl = `${BASE_URL}/search?keyword=${encodeURIComponent(keyword)}`;
+  const cleanFull = title.replace(/[:\-'".,!?]/g, " ").replace(/\s+/g, " ").trim();
+  const words = cleanFull.split(" ");
+  const keywordCandidates = [
+    cleanFull,
+    words.slice(0, 3).join(" "),
+    words.slice(0, 2).join(" "),
+  ].filter((v, i, a) => v && a.indexOf(v) === i);
 
-  const res = await fetch(searchUrl, {
-    headers: { "User-Agent": UA, Referer: BASE_URL + "/" },
-  });
-  if (!res.ok) throw new Error(`Search gagal (${res.status}) di ${searchUrl}`);
-
-  const html = await res.text();
   const regex =
     type === "movie"
       ? /href="((?:https?:\/\/[^"]+)?\/watch-movie\/[^"]+)"/gi
-      : /href="((?:https?:\/\/[^"]+)?\/watch-tv\/[^"]+)"/gi;
+      : /href="((?:https?:\/\/[^"]+)?\/watch-(?:series|tv)\/[^"]+)"/gi;
 
-  const links = [];
-  let m;
-  while ((m = regex.exec(html)) !== null) {
-    const full = m[1].startsWith("http") ? m[1] : `${BASE_URL}${m[1]}`;
-    if (!links.includes(full)) links.push(full);
+  const slugTarget = cleanFull.toLowerCase().replace(/\s+/g, "-");
+
+  for (const kw of keywordCandidates) {
+    const searchUrl = `${BASE_URL}/search?keyword=${encodeURIComponent(kw)}`;
+    const res = await fetch(searchUrl, {
+      headers: { "User-Agent": UA, Referer: BASE_URL + "/" },
+    });
+    if (!res.ok) continue;
+
+    const html = await res.text();
+    const links = [];
+    let m;
+    while ((m = regex.exec(html)) !== null) {
+      const full = m[1].startsWith("http") ? m[1] : `${BASE_URL}${m[1]}`;
+      if (!links.includes(full)) links.push(full);
+    }
+
+    if (links.length) {
+      const best =
+        links.find((u) => u.includes(slugTarget) && year && u.includes(year)) ||
+        links.find((u) => u.includes(slugTarget)) ||
+        (year && links.find((u) => u.includes(year))) ||
+        links[0];
+      return best;
+    }
   }
 
-  if (!links.length) throw new Error(`Tidak ada hasil ${type} untuk "${title}" di flixhqz.net`);
+  // Fallback langsung ke slug umum jika search gagal
+  if (type === "movie" && year) {
+    return `${BASE_URL}/watch-movie/${slugTarget}-${year}-online-subtitrat/`;
+  }
+  if (type === "tv" && year) {
+    return `${BASE_URL}/watch-series/${slugTarget}-${year}-watch-online/`;
+  }
 
-  return (year && links.find((u) => u.includes(year))) || links[0];
+  throw new Error(`Tidak ada hasil ${type} untuk "${title}" di flixhqz.net`);
 }
 
 // 2. Ambil daftar server dari POST /ajax/ajax.php
@@ -111,7 +136,7 @@ async function getServersFromWatchPage(watchUrl) {
       break;
     }
   }
-  if (!token) throw new Error("Token players tidak ditemukan di halaman watch-movie");
+  if (!token) throw new Error(`Token players tidak ditemukan di ${watchUrl}`);
 
   const fd = new FormData();
   fd.append("players", token);
@@ -131,7 +156,7 @@ async function getServersFromWatchPage(watchUrl) {
   return Array.isArray(json) ? json : json ? [json] : [];
 }
 
-// 3. Ambil subtitle dari URL sub.info / subget (qqqcdn.cloud)
+// 3. Ambil subtitle dari URL sub.info / subget
 async function fetchSubtitlesFromParam(embedUrl) {
   try {
     const u = new URL(embedUrl);
@@ -147,14 +172,13 @@ async function fetchSubtitlesFromParam(embedUrl) {
   }
 }
 
-// 4. Ekstrak link .m3u8 dari halaman embed (support plain HTML & Dean Edwards packer)
+// 4. Ekstrak link .m3u8 dari halaman embed
 async function extractStreamFromEmbed(embedUrl, referer) {
   const res = await fetch(embedUrl, {
     headers: { "User-Agent": UA, Referer: referer },
   });
   const html = await res.text();
 
-  // Coba cari langsung di HTML, lalu di semua blok packed JS
   let m3u8Match = html.match(/https?:\/\/[^"'\\\s]+\.m3u8[^"'\\\s]*/i);
 
   if (!m3u8Match) {
@@ -187,6 +211,112 @@ async function extractStreamFromEmbed(embedUrl, referer) {
   };
 }
 
+// Pilih server terbaik yang menghasilkan .m3u8
+async function resolveBestStream(servers, watchUrl) {
+  let bestResult = null;
+  for (const s of servers) {
+    const link = s?.link || s?.url || s?.embed || s?.src;
+    if (!link || !/^https?:\/\//i.test(link)) continue;
+    if (link.includes("videasy.net")) continue;
+
+    try {
+      const result = await extractStreamFromEmbed(link, watchUrl);
+      if (result.m3u8) {
+        bestResult = { server: s.name, ...result };
+        break;
+      }
+      if (!bestResult) bestResult = { server: s.name, ...result };
+    } catch {}
+  }
+  return bestResult;
+}
+
+// Daftar domain CDN/embed yang diizinkan untuk di-proxy (cegah SSRF)
+const ALLOWED_PROXY_HOSTS = [
+  "vmptp.online",
+  "q2f77zys.com",
+  "kaembed.net",
+  "ntwwju5fb.org",
+  "qqqcdn.cloud",
+];
+
+function isAllowedProxyUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(host)
+    ) {
+      return false;
+    }
+
+    return ALLOWED_PROXY_HOSTS.some(
+      (allowed) => host === allowed || host.endsWith(`.${allowed}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Proxy HLS (.m3u8 & .ts) dengan allowlist domain
+app.get("/proxy", async (req, res) => {
+  try {
+    const targetUrl = req.query.url;
+    const referer = req.query.referer || "https://kaembed.net/";
+
+    if (!targetUrl || !isAllowedProxyUrl(targetUrl)) {
+      return res.status(403).send("URL tidak diizinkan oleh proxy");
+    }
+
+    const safeReferer = isAllowedProxyUrl(referer) ? referer : "https://kaembed.net/";
+    const origin = new URL(safeReferer).origin;
+
+    const upstream = await fetch(targetUrl, {
+      headers: {
+        "User-Agent": UA,
+        Referer: safeReferer,
+        Origin: origin,
+      },
+      redirect: "error",
+    });
+
+    if (!upstream.ok) {
+      return res.status(upstream.status).send(`Upstream error: ${upstream.status}`);
+    }
+
+    const contentType = upstream.headers.get("content-type") || "application/octet-stream";
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Content-Type", contentType);
+
+    if (targetUrl.includes(".m3u8") || contentType.includes("mpegurl")) {
+      const text = await upstream.text();
+      const base = new URL(targetUrl);
+      const rewritten = text
+        .split("\n")
+        .map((line) => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith("#")) return line;
+          const absUrl = trimmed.startsWith("http")
+            ? trimmed
+            : new URL(trimmed, base).toString();
+          return `/proxy?url=${encodeURIComponent(absUrl)}&referer=${encodeURIComponent(safeReferer)}`;
+        })
+        .join("\n");
+      return res.send(rewritten);
+    }
+
+    const arrayBuffer = await upstream.arrayBuffer();
+    res.send(Buffer.from(arrayBuffer));
+  } catch (err) {
+    res.status(500).send(`Proxy error: ${err.message}`);
+  }
+});
+
 // Health check
 app.get("/", (req, res) => {
   res.json({
@@ -194,6 +324,8 @@ app.get("/", (req, res) => {
     baseUrl: BASE_URL,
     endpoints: {
       movie: "/movie/{tmdb_id}",
+      tv: "/tv/{tmdb_id}/{season}/{episode}",
+      proxy: "/proxy?url={m3u8_url}&referer={referer}",
     },
   });
 });
@@ -204,26 +336,34 @@ app.get("/movie/:tmdbId", async (req, res) => {
     const { title, year } = await getTmdbInfo(req.params.tmdbId, "movie");
     const watchUrl = await searchFlixhqz(title, year, "movie");
     const servers = await getServersFromWatchPage(watchUrl);
-
-    let bestResult = null;
-    for (const s of servers) {
-      const link = s?.link || s?.url || s?.embed || s?.src;
-      if (!link || !/^https?:\/\//i.test(link)) continue;
-      if (link.includes("videasy.net")) continue; // skip iframe player pihak ketiga
-
-      try {
-        const result = await extractStreamFromEmbed(link, watchUrl);
-        if (result.m3u8) {
-          bestResult = { server: s.name, ...result };
-          break;
-        }
-        if (!bestResult) bestResult = { server: s.name, ...result };
-      } catch {}
-    }
+    const bestResult = await resolveBestStream(servers, watchUrl);
 
     res.json({
       title,
       year,
+      watchUrl,
+      ...(bestResult || {}),
+      servers,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Endpoint TV Series: GET /tv/:tmdbId/:season/:episode
+app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
+  try {
+    const { tmdbId, season, episode } = req.params;
+    const { title, year } = await getTmdbInfo(tmdbId, "tv");
+    const watchUrl = await searchFlixhqz(title, year, "tv");
+    const servers = await getServersFromWatchPage(watchUrl);
+    const bestResult = await resolveBestStream(servers, watchUrl);
+
+    res.json({
+      title,
+      year,
+      season: Number(season),
+      episode: Number(episode),
       watchUrl,
       ...(bestResult || {}),
       servers,
