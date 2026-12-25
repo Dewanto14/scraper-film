@@ -1,5 +1,6 @@
 const express = require("express");
 const cors = require("cors");
+const { Readable } = require("stream");
 
 const app = express();
 app.use(cors());
@@ -188,7 +189,7 @@ async function fetchSubtitlesFromParam(embedUrl) {
   }
 }
 
-// 4. Ekstrak link .m3u8 dari halaman embed + debug sementara jika gagal
+// 4. Ekstrak link .m3u8 dari halaman embed
 async function extractStreamFromEmbed(embedUrl, referer) {
   const res = await fetch(embedUrl, {
     headers: {
@@ -230,26 +231,12 @@ async function extractStreamFromEmbed(embedUrl, referer) {
     },
     m3u8: m3u8Match ? m3u8Match[0] : null,
     subtitles,
-    // Debug sementara kalau m3u8 masih null
-    ...(!m3u8Match
-      ? {
-          debug: {
-            status: res.status,
-            finalUrl: res.url,
-            htmlLength: html.length,
-            hasEval: html.includes("eval(function(p,a,c,k,e"),
-            preview: html.slice(0, 300),
-          },
-        }
-      : {}),
   };
 }
 
-// Pilih server terbaik yang menghasilkan .m3u8 + simpan log attempts semua server
+// Pilih server terbaik yang menghasilkan .m3u8
 async function resolveBestStream(servers, watchUrl) {
   let bestResult = null;
-  const attempts = [];
-
   for (const s of servers) {
     const link = s?.link || s?.url || s?.embed || s?.src;
     if (!link || !/^https?:\/\//i.test(link)) continue;
@@ -257,27 +244,17 @@ async function resolveBestStream(servers, watchUrl) {
 
     try {
       const result = await extractStreamFromEmbed(link, watchUrl);
-      attempts.push({
-        server: s.name,
-        embedUrl: link,
-        hasM3u8: !!result.m3u8,
-        debug: result.debug || null,
-      });
-
       if (result.m3u8) {
         bestResult = { server: s.name, ...result };
         break;
       }
       if (!bestResult) bestResult = { server: s.name, ...result };
-    } catch (e) {
-      attempts.push({ server: s.name, embedUrl: link, error: e.message });
-    }
+    } catch {}
   }
-
-  return bestResult ? { ...bestResult, attempts } : { attempts };
+  return bestResult;
 }
 
-// Proteksi SSRF: blokir localhost & IP privat, tapi izinkan domain CDN video mana pun
+// Proteksi SSRF: blokir localhost & IP privat, izinkan CDN video
 function isSafeProxyUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
@@ -293,14 +270,13 @@ function isSafeProxyUrl(rawUrl) {
     ) {
       return false;
     }
-
     return true;
   } catch {
     return false;
   }
 }
 
-// Proxy HLS (.m3u8 & .ts)
+// Proxy HLS (.m3u8 & .ts) dengan Streaming Pipe + Range Header
 app.get("/proxy", async (req, res) => {
   try {
     const targetUrl = req.query.url;
@@ -313,22 +289,36 @@ app.get("/proxy", async (req, res) => {
     const safeReferer = isSafeProxyUrl(referer) ? referer : "https://kaembed.net/";
     const origin = new URL(safeReferer).origin;
 
+    const headers = {
+      "User-Agent": UA,
+      Referer: safeReferer,
+      Origin: origin,
+    };
+    if (req.headers.range) {
+      headers.Range = req.headers.range;
+    }
+
     const upstream = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": UA,
-        Referer: safeReferer,
-        Origin: origin,
-      },
+      headers,
       redirect: "follow",
     });
 
-    if (!upstream.ok) {
+    if (!upstream.ok && upstream.status !== 206) {
       return res.status(upstream.status).send(`Upstream error: ${upstream.status}`);
     }
 
     const contentType = upstream.headers.get("content-type") || "application/octet-stream";
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Content-Type", contentType);
+
+    if (upstream.headers.get("content-range")) {
+      res.setHeader("Content-Range", upstream.headers.get("content-range"));
+    }
+    if (upstream.headers.get("accept-ranges")) {
+      res.setHeader("Accept-Ranges", upstream.headers.get("accept-ranges"));
+    }
+
+    res.status(upstream.status);
 
     if (targetUrl.includes(".m3u8") || contentType.includes("mpegurl")) {
       const text = await upstream.text();
@@ -347,8 +337,12 @@ app.get("/proxy", async (req, res) => {
       return res.send(rewritten);
     }
 
-    const arrayBuffer = await upstream.arrayBuffer();
-    res.send(Buffer.from(arrayBuffer));
+    if (upstream.body) {
+      Readable.fromWeb(upstream.body).pipe(res);
+    } else {
+      const arrayBuffer = await upstream.arrayBuffer();
+      res.send(Buffer.from(arrayBuffer));
+    }
   } catch (err) {
     res.status(500).send(`Proxy error: ${err.message}`);
   }
