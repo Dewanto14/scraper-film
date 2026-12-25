@@ -231,58 +231,20 @@ async function resolveBestStream(servers, watchUrl) {
   return bestResult;
 }
 
-// Daftar domain CDN/embed yang diizinkan untuk di-proxy (cegah SSRF)
-const ALLOWED_PROXY_HOSTS = [
-  "vmptp.online",
-  "q2f77zys.com",
-  "kaembed.net",
-  "ntwwju5fb.org",
-  "qqqcdn.cloud",
-];
-
-function isAllowedProxyUrl(rawUrl) {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:") return false;
-
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(host)
-    ) {
-      return false;
-    }
-
-    return ALLOWED_PROXY_HOSTS.some(
-      (allowed) => host === allowed || host.endsWith(`.${allowed}`)
-    );
-  } catch {
-    return false;
-  }
-}
-
-// Proxy HLS (.m3u8 & .ts) dengan allowlist domain
+// Proxy HLS (.m3u8 & .ts) agar bebas 403/CORS & tidak buffering muter
 app.get("/proxy", async (req, res) => {
   try {
     const targetUrl = req.query.url;
     const referer = req.query.referer || "https://kaembed.net/";
+    if (!targetUrl) return res.status(400).send("Parameter url wajib diisi");
 
-    if (!targetUrl || !isAllowedProxyUrl(targetUrl)) {
-      return res.status(403).send("URL tidak diizinkan oleh proxy");
-    }
-
-    const safeReferer = isAllowedProxyUrl(referer) ? referer : "https://kaembed.net/";
-    const origin = new URL(safeReferer).origin;
-
+    const origin = new URL(referer).origin;
     const upstream = await fetch(targetUrl, {
       headers: {
         "User-Agent": UA,
-        Referer: safeReferer,
+        Referer: referer,
         Origin: origin,
       },
-      redirect: "error",
     });
 
     if (!upstream.ok) {
@@ -304,7 +266,7 @@ app.get("/proxy", async (req, res) => {
           const absUrl = trimmed.startsWith("http")
             ? trimmed
             : new URL(trimmed, base).toString();
-          return `/proxy?url=${encodeURIComponent(absUrl)}&referer=${encodeURIComponent(safeReferer)}`;
+          return `/proxy?url=${encodeURIComponent(absUrl)}&referer=${encodeURIComponent(referer)}`;
         })
         .join("\n");
       return res.send(rewritten);
