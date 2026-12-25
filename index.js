@@ -11,7 +11,7 @@ const SFLIX_ORIGIN = "https://sflixs.one";
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-// Daftar semua server Sflix yang dicoba berurutan
+// Daftar server utama Sflix yang dicoba berurutan
 const SFLIX_SERVERS = [
   "miami",
   "boise",
@@ -21,16 +21,6 @@ const SFLIX_SERVERS = [
   "reno",
   "oakland",
   "seattle",
-  "phoenix",
-  "atlanta",
-  "portland",
-  "austin",
-  "dallas",
-  "munich",
-  "berlin",
-  "paris",
-  "delhi",
-  "cancun",
 ];
 
 // Cache seed Sflix (berlaku ~30 detik per mediaId)
@@ -161,7 +151,7 @@ async function getSflixSeed(mediaId, forceRefresh = false) {
       Origin: SFLIX_ORIGIN,
       Referer: SFLIX_ORIGIN + "/",
     },
-    signal: AbortSignal.timeout(4000),
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) throw new Error(`Sflix seed error: ${res.status}`);
 
@@ -175,7 +165,7 @@ async function fetchSflixServer(server, info, type, season = 1, episode = 1) {
   const run = async (forceRefresh = false) => {
     const seed = await getSflixSeed(info.tmdbId, forceRefresh);
     const params = new URLSearchParams({
-      title: info.title, // Jangan double-encode dengan encodeURIComponent
+      title: info.title,
       mediaType: type === "movie" ? "movie" : "tv",
       year: info.year || "",
       episodeId: String(episode),
@@ -198,7 +188,7 @@ async function fetchSflixServer(server, info, type, season = 1, episode = 1) {
         Origin: SFLIX_ORIGIN,
         Referer: SFLIX_ORIGIN + "/",
       },
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) {
       const err = new Error(`Sflix ${server} HTTP ${res.status}`);
@@ -256,7 +246,7 @@ async function resolveFromSflix(info, type, season = 1, episode = 1) {
     }
   }
   console.error("Sflix failed:", sflixErrors);
-  return null;
+  return { m3u8: null, sflixErrors };
 }
 
 // ======================= TMDB HELPER =======================
@@ -673,6 +663,7 @@ app.get("/movie/:tmdbId", async (req, res) => {
     return res.json({
       title: info.title,
       year: info.year,
+      sflixErrors: sflix?.sflixErrors || [],
       ...fallback,
     });
   } catch (err) {
@@ -715,6 +706,7 @@ app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
       year: info.year,
       season: s,
       episode: e,
+      sflixErrors: sflix?.sflixErrors || [],
       ...fallback,
     });
   } catch (err) {
