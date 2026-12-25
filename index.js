@@ -1,0 +1,241 @@
+const express = require("express");
+const cors = require("cors");
+
+const app = express();
+app.use(cors());
+
+const BASE_URL = "https://flixhqz.net";
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+// Unpacker standar untuk script obfuscated eval(function(p,a,c,k,e,d)...)
+function unpackDeanEdwards(packed) {
+  const match = packed.match(
+    /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',\s*(\d+),\s*(\d+),\s*'([\s\S]*?)'\.split\('\|'\)/
+  );
+  if (!match) return "";
+
+  let [, p, a, c, k] = match;
+  a = parseInt(a, 10);
+  c = parseInt(c, 10);
+  const dict = k.split("|");
+
+  const toBase = (num, base) => {
+    const chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (num === 0) return "0";
+    let res = "";
+    while (num > 0) {
+      res = chars[num % base] + res;
+      num = Math.floor(num / base);
+    }
+    return res;
+  };
+
+  while (c--) {
+    if (dict[c]) {
+      const token = toBase(c, a);
+      p = p.replace(new RegExp(`\\b${token}\\b`, "g"), dict[c]);
+    }
+  }
+  return p;
+}
+
+// Ambil judul & tahun resmi dari TMDB
+async function getTmdbInfo(tmdbId, type) {
+  const apiKey = process.env.TMDB_API_KEY;
+  if (!apiKey) throw new Error("TMDB_API_KEY belum diset di Environment Variables");
+
+  const res = await fetch(
+    `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}&language=en-US`
+  );
+  if (!res.ok) throw new Error(`TMDB API error: ${res.status}`);
+
+  const data = await res.json();
+  const title = data.title || data.name || "";
+  const dateStr = data.release_date || data.first_air_date || "";
+  const year = dateStr ? dateStr.split("-")[0] : "";
+
+  if (!title) throw new Error("Judul tidak ditemukan di TMDB");
+  return { title, year };
+}
+
+// 1. Search film/series di flixhqz.net/search?keyword=...
+async function searchFlixhqz(title, year, type) {
+  const keyword = title.replace(/[:\-]/g, " ").replace(/\s+/g, " ").trim();
+  const searchUrl = `${BASE_URL}/search?keyword=${encodeURIComponent(keyword)}`;
+
+  const res = await fetch(searchUrl, {
+    headers: { "User-Agent": UA, Referer: BASE_URL + "/" },
+  });
+  if (!res.ok) throw new Error(`Search gagal (${res.status}) di ${searchUrl}`);
+
+  const html = await res.text();
+  const regex =
+    type === "movie"
+      ? /href="((?:https?:\/\/[^"]+)?\/watch-movie\/[^"]+)"/gi
+      : /href="((?:https?:\/\/[^"]+)?\/watch-tv\/[^"]+)"/gi;
+
+  const links = [];
+  let m;
+  while ((m = regex.exec(html)) !== null) {
+    const full = m[1].startsWith("http") ? m[1] : `${BASE_URL}${m[1]}`;
+    if (!links.includes(full)) links.push(full);
+  }
+
+  if (!links.length) throw new Error(`Tidak ada hasil ${type} untuk "${title}" di flixhqz.net`);
+
+  return (year && links.find((u) => u.includes(year))) || links[0];
+}
+
+// 2. Ambil daftar server dari POST /ajax/ajax.php
+async function getServersFromWatchPage(watchUrl) {
+  const pageRes = await fetch(watchUrl, {
+    headers: { "User-Agent": UA, Referer: BASE_URL + "/" },
+  });
+  const html = await pageRes.text();
+
+  const tokenPatterns = [
+    /const\s+token\s*=\s*['"]([^'"]+)['"]/i,
+    /let\s+token\s*=\s*['"]([^'"]+)['"]/i,
+    /var\s+token\s*=\s*['"]([^'"]+)['"]/i,
+    /playersToken\s*[:=]\s*['"]([^'"]+)['"]/i,
+    /data-players(?:-[a-z]+)?=["']([^"']+)["']/i,
+    /data-token=["']([^"']+)["']/i,
+  ];
+
+  let token = null;
+  for (const re of tokenPatterns) {
+    const match = html.match(re);
+    if (match && match[1]) {
+      token = match[1];
+      break;
+    }
+  }
+  if (!token) throw new Error("Token players tidak ditemukan di halaman watch-movie");
+
+  const fd = new FormData();
+  fd.append("players", token);
+
+  const ajaxRes = await fetch(`${BASE_URL}/ajax/ajax.php`, {
+    method: "POST",
+    headers: {
+      "User-Agent": UA,
+      Referer: watchUrl,
+      Origin: BASE_URL,
+      "X-Requested-With": "XMLHttpRequest",
+    },
+    body: fd,
+  });
+
+  const json = await ajaxRes.json();
+  return Array.isArray(json) ? json : json ? [json] : [];
+}
+
+// 3. Ambil subtitle dari URL sub.info / subget (qqqcdn.cloud)
+async function fetchSubtitlesFromParam(embedUrl) {
+  try {
+    const u = new URL(embedUrl);
+    const subUrl = u.searchParams.get("sub.info") || u.searchParams.get("subget");
+    if (!subUrl) return [];
+
+    const res = await fetch(subUrl, { headers: { "User-Agent": UA } });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
+// 4. Ekstrak link .m3u8 dari halaman embed (support plain HTML & Dean Edwards packer)
+async function extractStreamFromEmbed(embedUrl, referer) {
+  const res = await fetch(embedUrl, {
+    headers: { "User-Agent": UA, Referer: referer },
+  });
+  const html = await res.text();
+
+  // Coba cari langsung di HTML, lalu di semua blok packed JS
+  let m3u8Match = html.match(/https?:\/\/[^"'\\\s]+\.m3u8[^"'\\\s]*/i);
+
+  if (!m3u8Match) {
+    const packedBlocks = html.match(/eval\(function\(p,a,c,k,e,[dr]\)[\s\S]*?<\/script>/gi) || [];
+    for (const block of packedBlocks) {
+      const unpacked = unpackDeanEdwards(block);
+      const found = unpacked.match(/https?:\/\/[^"'\\\s]+\.m3u8[^"'\\\s]*/i);
+      if (found) {
+        m3u8Match = found;
+        break;
+      }
+    }
+  }
+
+  let origin = BASE_URL;
+  try {
+    origin = new URL(embedUrl).origin;
+  } catch {}
+
+  const subtitles = await fetchSubtitlesFromParam(embedUrl);
+
+  return {
+    embedUrl,
+    headers: {
+      Origin: origin,
+      Referer: origin + "/",
+    },
+    m3u8: m3u8Match ? m3u8Match[0].replace(/\\/g, "") : null,
+    subtitles,
+  };
+}
+
+// Health check
+app.get("/", (req, res) => {
+  res.json({
+    api: "NOCTIS Custom FlixHQz Scraper API",
+    baseUrl: BASE_URL,
+    endpoints: {
+      movie: "/movie/{tmdb_id}",
+    },
+  });
+});
+
+// Endpoint Movie: GET /movie/:tmdbId
+app.get("/movie/:tmdbId", async (req, res) => {
+  try {
+    const { title, year } = await getTmdbInfo(req.params.tmdbId, "movie");
+    const watchUrl = await searchFlixhqz(title, year, "movie");
+    const servers = await getServersFromWatchPage(watchUrl);
+
+    let bestResult = null;
+    for (const s of servers) {
+      const link = s?.link || s?.url || s?.embed || s?.src;
+      if (!link || !/^https?:\/\//i.test(link)) continue;
+      if (link.includes("videasy.net")) continue; // skip iframe player pihak ketiga
+
+      try {
+        const result = await extractStreamFromEmbed(link, watchUrl);
+        if (result.m3u8) {
+          bestResult = { server: s.name, ...result };
+          break;
+        }
+        if (!bestResult) bestResult = { server: s.name, ...result };
+      } catch {}
+    }
+
+    res.json({
+      title,
+      year,
+      watchUrl,
+      ...(bestResult || {}),
+      servers,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+if (process.env.VERCEL !== "1") {
+  const PORT = process.env.PORT || 3001;
+  app.listen(PORT, () => console.log(`NOCTIS FlixHQz API jalan di http://localhost:${PORT}`));
+}
+
+module.exports = app;
