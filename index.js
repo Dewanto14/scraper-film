@@ -6,6 +6,13 @@ const app = express();
 app.use(cors());
 
 const BASE_URL = "https://flixhqz.net";
+const SFLIX_API_URL = "https://api.wecollege.net";
+const SFLIX_ORIGIN = "https://sflixs.one";
+const SFLIX_SERVERS = [
+  "miami", "boise", "nashville", "chicago", "vegas", "reno", "oakland",
+  "seattle", "phoenix", "atlanta", "portland", "austin", "dallas",
+  "munich", "berlin", "paris", "delhi", "cancun",
+];
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -47,7 +54,7 @@ async function getTmdbInfo(tmdbId, type) {
   if (!apiKey) throw new Error("TMDB_API_KEY belum diset di Environment Variables");
 
   const res = await fetch(
-    `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}&language=en-US`
+    `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=external_ids`
   );
   if (!res.ok) throw new Error(`TMDB API error: ${res.status}`);
 
@@ -55,9 +62,198 @@ async function getTmdbInfo(tmdbId, type) {
   const title = data.title || data.name || "";
   const dateStr = data.release_date || data.first_air_date || "";
   const year = dateStr ? dateStr.split("-")[0] : "";
+  const imdbId = data.imdb_id || data.external_ids?.imdb_id || "";
+  const totalSeasons = data.number_of_seasons || undefined;
 
   if (!title) throw new Error("Judul tidak ditemukan di TMDB");
-  return { title, year };
+  return { tmdbId, title, year, imdbId, totalSeasons };
+}
+
+const SFLIX_K_TABLE = [
+  1116352408, 1899447441, 3049323471, 3921009573,
+  961987163, 1508970993, 2453635748, 2870763221,
+  3624381080, 310598401, 607225278, 1426881987,
+  1925078388, 2162078206, 2614888103, 3248222580,
+];
+const SFLIX_MAGIC_BYTES = [109, 118, 109, 49];
+const sflixSeedCache = new Map();
+
+function sflixMix32(value) {
+  value >>>= 0;
+  value ^= value >>> 16;
+  value = Math.imul(value, 2246822507) >>> 0;
+  value ^= value >>> 13;
+  value = Math.imul(value, 3266489909) >>> 0;
+  return (value ^ (value >>> 16)) >>> 0;
+}
+
+function sflixRotl32(value, shift) {
+  value >>>= 0;
+  shift &= 31;
+  return shift === 0 ? value >>> 0 : ((value << shift) | (value >>> (32 - shift))) >>> 0;
+}
+
+function sflixIsOdd(value) {
+  return ((value * (value + 1)) & 1) === 1;
+}
+
+function sflixIsEven(value) {
+  return ((value * (value + 1)) & 1) === 0;
+}
+
+function initSflixPrng(seedString, mediaId) {
+  if (sflixIsOdd(seedString.length)) {
+    const S = Array(256);
+    for (let i = 0; i < 256; i++) S[i] = i;
+
+    let index = 0;
+    for (let i = 0; i < 256; i++) {
+      index = (index + S[i] + seedString.charCodeAt(i % seedString.length)) & 255;
+      const tmp = S[i];
+      S[i] = S[index];
+      S[index] = tmp;
+    }
+
+    let acc = 1732584193;
+    for (let i = 0; i < seedString.length; i++) {
+      acc = sflixRotl32((acc ^ Math.imul(seedString.charCodeAt(i), SFLIX_K_TABLE[i & 15])) >>> 0, 5);
+    }
+    return { S, acc: sflixMix32(acc) };
+  }
+
+  const S = Array(61);
+  let fnv = 2166136261;
+  for (let i = 0; i < seedString.length; i++) {
+    fnv = Math.imul(fnv ^ seedString.charCodeAt(i), 16777619) >>> 0;
+  }
+
+  let seed = sflixMix32(sflixMix32(fnv) ^ sflixMix32((Number(mediaId) >>> 0) ^ 2654435769)) >>> 0;
+  for (let i = 0; i < 8; i++) {
+    if (sflixIsEven(i)) {
+      const idx = seed % 61;
+      seed = sflixRotl32((seed + 2654435769) >>> 0, 7 + (i & 7));
+      S[idx] = (seed ^ sflixMix32(seed)) >>> 0;
+      seed = sflixMix32((seed + idx) >>> 0);
+    } else {
+      S[i] = SFLIX_K_TABLE[i & 15];
+    }
+  }
+  return { S, acc: sflixMix32(2779096485 ^ seed) >>> 0 };
+}
+
+function nextSflixPrng(state, counter) {
+  const idx = state.acc % 61;
+  const mask = 0 - Number(idx in state.S);
+  const value = state.S[idx] >>> 0;
+  const mixed = (value ^ (Math.imul(2654435769, counter + 1) >>> 0)) >>> 0;
+  let word = (((state.acc ^ mixed) >>> 0) | ((state.acc & mixed & mask) >>> 0)) >>> 0;
+  word = (sflixRotl32((word + state.acc) >>> 0, idx & 31) ^ sflixRotl32(state.acc, Math.imul(idx, 7) & 31)) >>> 0;
+  const acc = sflixMix32((word + 2654435769) >>> 0);
+  state.S[idx] = acc >>> 0;
+  state.acc = acc;
+  return acc >>> 0;
+}
+
+function decryptSflixPayload(payloadBase64, seedString, mediaId) {
+  const padded = payloadBase64.trim().replace(/-/g, "+").replace(/_/g, "/")
+    .padEnd(4 * Math.ceil(payloadBase64.trim().length / 4), "=");
+  const bytes = new Uint8Array(Buffer.from(padded, "base64"));
+  const state = initSflixPrng(seedString, mediaId);
+  let counter = 0;
+
+  for (let i = 0; i < bytes.length;) {
+    const word = nextSflixPrng(state, counter++);
+    bytes[i++] ^= word & 255;
+    if (i < bytes.length) bytes[i++] ^= (word >>> 8) & 255;
+    if (i < bytes.length) bytes[i++] ^= (word >>> 16) & 255;
+    if (i < bytes.length) bytes[i++] ^= (word >>> 24) & 255;
+  }
+
+  for (let i = 0; i < SFLIX_MAGIC_BYTES.length; i++) {
+    if (bytes[i] !== SFLIX_MAGIC_BYTES[i]) {
+      throw new Error("Sflix decrypt gagal: seed tidak cocok atau payload rusak");
+    }
+  }
+  return Buffer.from(bytes.subarray(SFLIX_MAGIC_BYTES.length)).toString("utf8");
+}
+
+async function getSflixSeed(mediaId, forceRefresh = false) {
+  const key = String(mediaId);
+  const now = Date.now();
+  const cached = sflixSeedCache.get(key);
+  if (!forceRefresh && cached && cached.expiresAt - 5000 > now) return cached.seed;
+
+  const res = await fetch(`${SFLIX_API_URL}/seed?mediaId=${encodeURIComponent(key)}`, {
+    headers: { "User-Agent": UA, Origin: SFLIX_ORIGIN, Referer: SFLIX_ORIGIN + "/" },
+  });
+  if (!res.ok) throw new Error(`Sflix seed error: ${res.status}`);
+
+  const data = await res.json();
+  const ttlMs = data.ttlMs ?? data.ttl ?? 30000;
+  sflixSeedCache.set(key, { seed: data.seed, expiresAt: now + ttlMs });
+  return data.seed;
+}
+
+async function fetchSflixServer(server, info, type, season = 1, episode = 1) {
+  const run = async (forceRefresh = false) => {
+    const seed = await getSflixSeed(info.tmdbId, forceRefresh);
+    const params = new URLSearchParams({
+      title: encodeURIComponent(info.title),
+      mediaType: type === "movie" ? "movie" : "tv",
+      year: info.year || "",
+      episodeId: String(episode),
+      seasonId: String(season),
+      tmdbId: String(info.tmdbId),
+      imdbId: info.imdbId || "",
+      seed,
+    });
+    if (info.totalSeasons) params.set("totalSeasons", String(info.totalSeasons));
+
+    const res = await fetch(`${SFLIX_API_URL}/${server}/sources?${params.toString()}`, {
+      headers: { "User-Agent": UA, Origin: SFLIX_ORIGIN, Referer: SFLIX_ORIGIN + "/" },
+    });
+    if (!res.ok) {
+      const error = new Error(`Sflix ${server} HTTP ${res.status}`);
+      error.status = res.status;
+      throw error;
+    }
+
+    const encryptedText = await res.text();
+    const decryptedJson = decryptSflixPayload(encryptedText, seed, info.tmdbId);
+    return JSON.parse(decryptedJson);
+  };
+
+  try {
+    return await run(false);
+  } catch (err) {
+    if (err.status === 401) {
+      sflixSeedCache.delete(String(info.tmdbId));
+      return await run(true);
+    }
+    throw err;
+  }
+}
+
+async function resolveFromSflix(info, type, season = 1, episode = 1) {
+  for (const server of SFLIX_SERVERS) {
+    try {
+      const data = await fetchSflixServer(server, info, type, season, episode);
+      const sources = Array.isArray(data.sources) ? data.sources : [];
+      const playable = sources.find((source) => source && (source.url || source.file || source.src));
+      if (!playable) continue;
+
+      return {
+        provider: "sflix",
+        server,
+        m3u8: playable.url || playable.file || playable.src,
+        headers: { Origin: SFLIX_ORIGIN, Referer: SFLIX_ORIGIN + "/" },
+        sources,
+        subtitles: Array.isArray(data.subtitles) ? data.subtitles : [],
+        ...(data.thumbnail ? { thumbnail: data.thumbnail } : {}),
+      };
+    } catch {}
+  }
+  return null;
 }
 
 // 1. Smart Search di flixhqz.net (support /watch-movie/ & /watch-series/)
@@ -279,6 +475,7 @@ function isSafeProxyUrl(rawUrl) {
     ) {
       return false;
     }
+
     return true;
   } catch {
     return false;
@@ -373,17 +570,24 @@ app.get("/", (req, res) => {
 // Endpoint Movie: GET /movie/:tmdbId
 app.get("/movie/:tmdbId", async (req, res) => {
   try {
-    const { title, year } = await getTmdbInfo(req.params.tmdbId, "movie");
-    const watchUrl = await searchFlixhqz(title, year, "movie");
-    const servers = await getServersFromWatchPage(watchUrl);
-    const bestResult = await resolveBestStream(servers, watchUrl);
+    const info = await getTmdbInfo(req.params.tmdbId, "movie");
+    const sflixResult = await resolveFromSflix(info, "movie");
+
+    let flixhqzResult = null;
+    let watchUrl = null;
+    let servers = [];
+    if (!sflixResult) {
+      watchUrl = await searchFlixhqz(info.title, info.year, "movie");
+      servers = await getServersFromWatchPage(watchUrl);
+      flixhqzResult = await resolveBestStream(servers, watchUrl);
+    }
 
     res.json({
-      title,
-      year,
-      watchUrl,
-      ...(bestResult || {}),
-      servers,
+      title: info.title,
+      year: info.year,
+      ...(watchUrl ? { watchUrl } : {}),
+      ...(sflixResult || flixhqzResult || {}),
+      ...(servers.length ? { servers } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -394,22 +598,31 @@ app.get("/movie/:tmdbId", async (req, res) => {
 app.get("/tv/:tmdbId/:season/:episode", async (req, res) => {
   try {
     const { tmdbId, season, episode } = req.params;
-    const { title, year } = await getTmdbInfo(tmdbId, "tv");
-    const watchUrl = await searchFlixhqz(title, year, "tv");
-    const episodeUrl = buildEpisodeUrl(watchUrl, season, episode);
+    const seasonNumber = Number(season);
+    const episodeNumber = Number(episode);
+    const info = await getTmdbInfo(tmdbId, "tv");
+    const sflixResult = await resolveFromSflix(info, "tv", seasonNumber, episodeNumber);
 
-    const servers = await getServersFromWatchPage(episodeUrl, season, episode);
-    const bestResult = await resolveBestStream(servers, episodeUrl);
+    let flixhqzResult = null;
+    let watchUrl = null;
+    let episodeUrl = null;
+    let servers = [];
+    if (!sflixResult) {
+      watchUrl = await searchFlixhqz(info.title, info.year, "tv");
+      episodeUrl = buildEpisodeUrl(watchUrl, seasonNumber, episodeNumber);
+      servers = await getServersFromWatchPage(episodeUrl, seasonNumber, episodeNumber);
+      flixhqzResult = await resolveBestStream(servers, episodeUrl);
+    }
 
     res.json({
-      title,
-      year,
-      season: Number(season),
-      episode: Number(episode),
-      watchUrl,
-      episodeUrl,
-      ...(bestResult || {}),
-      servers,
+      title: info.title,
+      year: info.year,
+      season: seasonNumber,
+      episode: episodeNumber,
+      ...(watchUrl ? { watchUrl } : {}),
+      ...(episodeUrl ? { episodeUrl } : {}),
+      ...(sflixResult || flixhqzResult || {}),
+      ...(servers.length ? { servers } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
