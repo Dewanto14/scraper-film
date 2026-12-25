@@ -8,7 +8,7 @@ app.use(cors());
 const FLIXHQZ_URL = "https://flixhqz.net";
 const SFLIX_API_URL = "https://api.wecollege.net";
 const SFLIX_ORIGIN = "https://www.vidy.st";
-const WYZIE_SUBS_URL = "https://sub.wyzie.ru";
+const WYZIE_SUBS_URL = "https://sub.wyzie.io";
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -255,20 +255,33 @@ async function resolveFromSflix(info, type, season = 1, episode = 1) {
 
 // ======================= WYZIE SUBS & MERGER =======================
 
-async function fetchWyzieSubtitles(tmdbId, type, season = null, episode = null) {
-  try {
-    const params = new URLSearchParams({ id: String(tmdbId) });
+async function fetchWyzieSubtitles(info, type, season = null, episode = null) {
+  const apiKey = process.env.WYZIE_API_KEY;
+  if (!apiKey) return [];
+
+  const tryFetch = async (id) => {
+    const params = new URLSearchParams({
+      id: String(id),
+      key: apiKey,
+    });
     if (type === "tv" && season && episode) {
       params.set("season", String(season));
       params.set("episode", String(episode));
     }
     const res = await fetch(`${WYZIE_SUBS_URL}/search?${params.toString()}`, {
       headers: { "User-Agent": UA, Accept: "application/json" },
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) return [];
     const data = await res.json();
-    if (!Array.isArray(data)) return [];
+    return Array.isArray(data) ? data : [];
+  };
+
+  try {
+    let data = await tryFetch(info.tmdbId);
+    if (!data.length && info.imdbId) {
+      data = await tryFetch(info.imdbId);
+    }
 
     return data
       .filter((s) => s && (s.url || s.file))
