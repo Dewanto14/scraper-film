@@ -257,7 +257,9 @@ async function resolveFromSflix(info, type, season = 1, episode = 1) {
 
 async function fetchWyzieSubtitles(info, type, season = null, episode = null) {
   const apiKey = process.env.WYZIE_API_KEY;
-  if (!apiKey) return [];
+  if (!apiKey) {
+    return { subs: [], debug: "WYZIE_API_KEY tidak terbaca di process.env" };
+  }
 
   const tryFetch = async (id) => {
     const params = new URLSearchParams({
@@ -268,22 +270,32 @@ async function fetchWyzieSubtitles(info, type, season = null, episode = null) {
       params.set("season", String(season));
       params.set("episode", String(episode));
     }
-    const res = await fetch(`${WYZIE_SUBS_URL}/search?${params.toString()}`, {
+    const url = `${WYZIE_SUBS_URL}/search?${params.toString()}`;
+    const res = await fetch(url, {
       headers: { "User-Agent": UA, Accept: "application/json" },
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(7000),
     });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data) ? data : [];
+    const text = await res.text();
+    if (!res.ok) {
+      return { ok: false, status: res.status, body: text.slice(0, 200), data: [] };
+    }
+    try {
+      const data = JSON.parse(text);
+      return { ok: true, status: res.status, count: Array.isArray(data) ? data.length : 0, data: Array.isArray(data) ? data : [] };
+    } catch {
+      return { ok: false, status: res.status, body: "Bukan JSON: " + text.slice(0, 150), data: [] };
+    }
   };
 
   try {
-    let data = await tryFetch(info.tmdbId);
-    if (!data.length && info.imdbId) {
-      data = await tryFetch(info.imdbId);
+    let r = await tryFetch(info.tmdbId);
+    let usedId = `tmdb:${info.tmdbId}`;
+    if (!r.data.length && info.imdbId) {
+      r = await tryFetch(info.imdbId);
+      usedId = `imdb:${info.imdbId}`;
     }
 
-    return data
+    const subs = r.data
       .filter((s) => s && (s.url || s.file))
       .map((s) => ({
         file: s.url || s.file,
@@ -292,8 +304,10 @@ async function fetchWyzieSubtitles(info, type, season = null, episode = null) {
         source: "wyzie",
         format: s.format || (String(s.url || s.file).includes(".srt") ? "srt" : "vtt"),
       }));
-  } catch {
-    return [];
+
+    return { subs, debug: { usedId, ...r, data: undefined } };
+  } catch (err) {
+    return { subs: [], debug: { error: err.message } };
   }
 }
 
